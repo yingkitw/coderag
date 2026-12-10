@@ -208,7 +208,7 @@ async fn indexes_hierarchical_parent_rollups() {
 }
 
 #[tokio::test]
-async fn unchanged_files_backfill_missing_outlines() {
+async fn v1_index_migrates_and_backfills_without_reembedding() {
     let (dir, config) = setup_project();
     {
         let mut engine = Engine::open(dir.path(), config.clone()).unwrap();
@@ -217,7 +217,7 @@ async fn unchanged_files_backfill_missing_outlines() {
 
     // Simulate an index created before outline nodes existed.
     let conn = rusqlite::Connection::open(dir.path().join(".coderag/index.db")).unwrap();
-    conn.execute("DELETE FROM outline_nodes", []).unwrap();
+    conn.execute("DROP TABLE outline_nodes", []).unwrap();
     conn.execute(
         "UPDATE meta SET value = '1' WHERE key = 'format_version'",
         [],
@@ -230,6 +230,11 @@ async fn unchanged_files_backfill_missing_outlines() {
     assert_eq!(report.files_unchanged, 2);
     assert_eq!(report.outlines_backfilled, 2);
     assert!(engine.file_outline("src/http.rs").unwrap().is_some());
+    let hits = engine
+        .search("http retry backoff delay", SearchOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(hits[0].chunk.path, "src/http.rs");
     let conn = rusqlite::Connection::open(dir.path().join(".coderag/index.db")).unwrap();
     let version: String = conn
         .query_row(
@@ -239,6 +244,32 @@ async fn unchanged_files_backfill_missing_outlines() {
         )
         .unwrap();
     assert_eq!(version, "2");
+}
+
+#[tokio::test]
+async fn unsupported_future_format_fails_at_open() {
+    let (dir, config) = setup_project();
+    {
+        let mut engine = Engine::open(dir.path(), config.clone()).unwrap();
+        engine.index(IndexOptions::default()).await.unwrap();
+    }
+    let conn = rusqlite::Connection::open(dir.path().join(".coderag/index.db")).unwrap();
+    conn.execute(
+        "UPDATE meta SET value = '99' WHERE key = 'format_version'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let err = match Engine::open(dir.path(), config) {
+        Err(err) => err,
+        Ok(_) => panic!("expected future format version to fail"),
+    };
+    assert!(
+        err.to_string()
+            .contains("unsupported index format version 99"),
+        "{err}"
+    );
 }
 
 #[tokio::test]

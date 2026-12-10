@@ -6,12 +6,12 @@ the bottom.
 
 ## Next
 
-1. **Index migrations** — generalize the `format_version` migration path into
-   a schema diff runner so future old `index.db` files upgrade in place
-   instead of demanding `--rebuild` for benign changes (e.g. adding an
-   indexed column, the `vchunks` companion table). The v1→v2 outline migration
-   is now the concrete reference pattern.
-   *Success criterion:* migration test: v2 db opens and serves correct results after a future benign upgrade.
+1. **Coverage harness for CLI + OpenAI provider** — llvm-cov now measures
+   76% total lines but `coderag-cli` and `embedding/openai.rs` are both 0%.
+   Add hermetic integration coverage: CLI binary tests over temp projects and
+   a local HTTP mock for embeddings (batching, response ordering, retryable
+   vs hard failures).
+   *Success criterion:* total line coverage ≥85%, OpenAI provider ≥80%, CLI >50%; full gate stays green.
 2. **More grammars** — ruby, c#, php, kotlin, zig, swift, lua (each behind
    `lang-*`; update `langs.rs` + chunker tests + `coderag languages`).
    *Success criterion:* per-language chunker test asserting symbols found; docs_sync green.
@@ -48,6 +48,14 @@ the bottom.
 
 ## Done
 
+- 2026-12-10 — Transactional index-format migrations: schema ownership moved
+  out of the engine into `store/migrations.rs`, with the v1 baseline plus an
+  ordered migration chain (`1→2` outline nodes) applied to new and existing
+  databases alike. Migration DDL and `meta.format_version` update in one
+  transaction; unknown future versions fail before index-table mutation; synthetic
+  future-migration tests cover indexed-column upgrades and rollback. The v1
+  integration test now drops the pre-migration table, verifies unchanged-file
+  backfill, correct search results, and format advancement.
 - 2026-12-10 — Hierarchical symbol outlines + parent rollups: every indexed
   file is parsed into a nested definition tree; nodes carry deterministic
   structural summaries and parents store direct-child rollups (ported from
@@ -113,3 +121,4 @@ the bottom.
 | 2026-11-15 (e) | 4 (unchanged; gate re-run green post-housekeeping) | 4 (unchanged) | 4 (unchanged) | 5 (docs_sync enforced locally; NOTE: hosted CI removed — gate is a pre-push manual step now, slight regression in enforcement) | 5 (unchanged) | 4 (unchanged) | 26 | Docs enforcement weakened by CI removal → compensate: run the full gate (Step 3) before every push; revisit hosted CI if lapses occur |
 | 2026-11-15 (f) | 4 (unchanged; 27 default + 30 ann tests green) | 4 (unchanged) | 4 (unchanged) | 5 (license/install docs accurate; library published and consumer-verified) | 5 (unchanged) | 4 (crates.io carries the library only; CLI build-from-repo) | 26 | Coverage still unmeasured → next action remains a coverage run, then the weakest measured dimension |
 | 2026-12-10 | 4 (32 default + 35 ann tests green incl. v1→v2 backfill; coverage unmeasured) | 4 (goldens + ANN parity unchanged; rollup context added but not yet measured as a retrieval feature) | 4 (clippy-clean; sqlite.rs is now the main hotspot alongside chunker) | 5 (docs_sync green; README/TODO/MEMORY updated) | 5 (library parse/outline APIs, hit rollups, CLI outline human+json) | 4 (no new deps; indexing now does a second tree-sitter parse per changed file) | 26 | Coverage still unmeasured → next action remains a coverage run; then assess outline retrieval value with golden queries |
+| 2026-12-10 (b) | 4 (39 default + 42 ann tests green; llvm-cov 76% total/~86% library lines, but CLI + OpenAI provider 0%) | 4 (goldens + ANN parity unchanged; rollup retrieval value still unmeasured) | 4 (clippy-clean; schema versioning now isolated in migrations.rs, chunker/sqlite remain hotspots) | 5 (docs_sync green; README/TODO/MEMORY/AGENTS updated) | 5 (migration is automatic inside existing open/index path; no CLI surface needed) | 4 (no new deps; migration cost is one small transaction on open) | 26 | Correctness coverage gaps are now measured → Next#1 CLI + OpenAI coverage harness |

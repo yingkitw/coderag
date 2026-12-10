@@ -61,6 +61,7 @@ crates/coderag             the library
   src/outline.rs             hierarchical symbol tree + structural rollups
   src/langs.rs               grammar registry (feature-gated per language)
   src/embedding/             provider trait + local & openai backends
+  src/store/migrations.rs    transactional index-format schema migrations
   src/store/sqlite.rs        SQLite persistence (files, chunks, vectors, outlines)
   src/engine.rs              incremental pipeline + hybrid search
   src/config.rs              .coderag/config.toml
@@ -134,9 +135,11 @@ summaries, rollups, and children for agents. In the library, use
 `Engine::file_outline(path)` for an indexed file or
 `coderag::parse_outline(path, source)` to parse source directly. Search hits
 include `rollup` when an outline is available, so a RAG caller receives the
-surrounding parent context without a second lookup. Indexes created before
-format v2 are migrated additively: the next `coderag index` backfills outlines
-for unchanged files without re-embedding them.
+surrounding parent context without a second lookup. Index formats upgrade in
+place through transactional migrations when the change is additive. For format
+v2 that means the next `coderag index` backfills outlines for unchanged files
+without re-embedding them; unsupported newer formats fail before index-table
+schema mutation.
 
 ### sqlite-vec candidate mirror (optional feature)
 

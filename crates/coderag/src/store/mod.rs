@@ -1,5 +1,6 @@
 //! Persistent vector storage.
 
+pub(crate) mod migrations;
 pub mod sqlite;
 
 #[cfg(feature = "ann")]

@@ -18,6 +18,7 @@ use crate::outline::CodeNode;
 
 #[cfg(feature = "ann")]
 use super::ann;
+use super::migrations;
 use super::SearchRecord;
 
 /// Aggregate counters for [`SqliteStore::stats`].
@@ -38,7 +39,7 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
-    /// Opens (creating if necessary) the store and applies pragmas + schema.
+    /// Opens (creating if necessary) the store, applies pragmas, and runs schema migrations.
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -48,52 +49,11 @@ impl SqliteStore {
         // registration, and engines can be opened concurrently.
         #[cfg(feature = "ann")]
         ann::register_extension()?;
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS meta(
-                key   TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS files(
-                path       TEXT PRIMARY KEY,
-                hash       BLOB NOT NULL,
-                size       INTEGER NOT NULL,
-                chunks     INTEGER NOT NULL,
-                indexed_at INTEGER NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS chunks(
-                id        BLOB PRIMARY KEY,
-                path      TEXT NOT NULL REFERENCES files(path) ON DELETE CASCADE,
-                language  TEXT NOT NULL,
-                symbol    TEXT,
-                kind      TEXT NOT NULL,
-                start_line INTEGER NOT NULL,
-                end_line  INTEGER NOT NULL,
-                content   TEXT NOT NULL,
-                context   TEXT NOT NULL DEFAULT '',
-                embedding BLOB NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS ix_chunks_path ON chunks(path);
-             CREATE TABLE IF NOT EXISTS outline_nodes(
-                id          TEXT PRIMARY KEY,
-                path        TEXT NOT NULL REFERENCES files(path) ON DELETE CASCADE,
-                parent_id   TEXT,
-                symbol_path TEXT NOT NULL,
-                name        TEXT NOT NULL,
-                kind        TEXT NOT NULL,
-                start_line  INTEGER NOT NULL,
-                end_line    INTEGER NOT NULL,
-                depth       INTEGER NOT NULL,
-                ordinal     INTEGER NOT NULL,
-                summary     TEXT NOT NULL,
-                rollup      TEXT NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS ix_outline_nodes_path ON outline_nodes(path);
-             CREATE INDEX IF NOT EXISTS ix_outline_nodes_parent ON outline_nodes(parent_id);",
-        )?;
+        migrations::ensure_schema(&mut conn)?;
         Ok(Self {
             conn,
             db_path: path.to_path_buf(),

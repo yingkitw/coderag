@@ -35,7 +35,7 @@ use crate::store::SqliteStore;
 use crate::tokens;
 
 /// Version of the on-disk index format.
-pub const INDEX_FORMAT_VERSION: &str = "2";
+pub const INDEX_FORMAT_VERSION: &str = crate::store::migrations::INDEX_FORMAT_VERSION;
 
 /// Live progress events emitted during [`Engine::index`].
 #[derive(Debug, Clone)]
@@ -271,20 +271,6 @@ impl Engine {
                     self.store
                         .meta_set("created_at", &now_seconds().to_string())?;
                     return Ok(true);
-                }
-                match self.store.meta_get("format_version")?.as_deref() {
-                    // v1 → v2 is additive: SqliteStore::open creates the
-                    // outline_nodes table and the indexing pass below
-                    // backfill-migrates unchanged files without re-embedding.
-                    None | Some("1") => self
-                        .store
-                        .meta_set("format_version", INDEX_FORMAT_VERSION)?,
-                    Some(version) if version != INDEX_FORMAT_VERSION => {
-                        return Err(Error::Config(format!(
-                            "unsupported index format version {version}; expected {INDEX_FORMAT_VERSION}"
-                        )));
-                    }
-                    Some(_) => {}
                 }
                 Ok(false)
             }
