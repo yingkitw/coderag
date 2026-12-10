@@ -152,7 +152,7 @@ pub struct SearchConfig {
     pub top_k: usize,
     /// Cap on consecutive hits from the same file, to keep results diverse.
     pub max_per_file: usize,
-    /// Weight of the lexical (token overlap) signal vs. cosine similarity.
+    /// Weight of the IDF-scored lexical coverage signal vs. cosine similarity.
     /// `0.15` means `score = 0.85 * cosine + 0.15 * lexical`.
     pub lexical_weight: f32,
     /// Discard hits below this final score.

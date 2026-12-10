@@ -415,6 +415,17 @@ impl SqliteStore {
             .map_err(Error::from)
     }
 
+    /// Loads the lexical text (`symbol + content + context`) for every chunk
+    /// without embeddings. Search uses this for corpus-wide document frequency
+    /// when the candidate path only hydrates a subset of chunks.
+    pub fn lexical_document_texts(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT COALESCE(symbol, '') || ' ' || content || ' ' || context FROM chunks",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
     /// Loads every chunk with its embedding (search input).
     pub fn all_records(&self, dimensions: usize) -> Result<Vec<SearchRecord>> {
         self.records_query(

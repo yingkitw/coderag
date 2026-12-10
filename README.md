@@ -49,7 +49,9 @@ coderag treats retrieval as an engineering problem:
   Switch to `--provider openai` (or Ollama/vLLM/LM Studio via `base_url`)
   for real semantic quality.
 - **Search is hybrid and explainable.** `score = 0.85·cosine + 0.15·lexical
-  + symbol bonus`, with per-file diversity caps. Every hit reports its
+  + symbol bonus`, where lexical coverage is weighted by inverse document
+  frequency so rare identifiers outweigh ubiquitous syntax tokens. Per-file
+  diversity caps keep one file from flooding results. Every hit reports its
   cosine and lexical components.
 
 ## Layout
@@ -221,6 +223,10 @@ compile a slim binary. `coderag languages` lists what your binary has.
 - **The local provider is lexical**, not neural: it matches vocabularies, not
   meaning. It's there so the tool works with zero setup and the tests are
   hermetic. For real semantic retrieval, use the OpenAI provider.
+- **IDF is computed at search time** over indexed chunks, so it always
+  reflects the current corpus and stays independent of search filters or the
+  ANN candidate pool. The exact-scan path reuses already loaded rows; filtered
+  and ANN searches may make an additional text-only pass over chunk contents.
 - Chunking is heuristic around the edges (anonymous functions, giant match
   arms), but it never loses bytes and never splits mid-line.
 - Outline summaries are **structural**, not model-written: they are excellent

@@ -141,6 +141,94 @@ async fn switching_embedding_setup_requires_rebuild() {
 }
 
 #[tokio::test]
+async fn idf_weighting_prefers_rare_query_terms_over_ubiquitous_tokens() {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::write(
+        dir.path().join("src/aaa_parse.rs"),
+        "pub fn parse() -> u64 { 0 }\n",
+    )
+    .unwrap();
+    for index in 0..5 {
+        fs::write(
+            dir.path().join(format!("src/filler{index}.rs")),
+            format!("pub fn parse_noise{index}() -> u64 {{ 0 }}\n"),
+        )
+        .unwrap();
+    }
+    fs::write(
+        dir.path().join("src/zzz_target.rs"),
+        "pub fn quuxification() -> u64 { 0 }\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("scripts")).unwrap();
+    for index in 0..3 {
+        fs::write(
+            dir.path().join(format!("scripts/parse_noise{index}.py")),
+            format!("def parse_noise{index}():\n    return 0\n"),
+        )
+        .unwrap();
+    }
+
+    let mut engine = Engine::open(dir.path(), CodeRagConfig::default()).unwrap();
+    engine.index(IndexOptions::default()).await.unwrap();
+
+    let hits = engine
+        .search(
+            "pub fn parse quuxification",
+            SearchOptions {
+                top_k: Some(10),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        hits.first().and_then(|hit| hit.chunk.symbol.as_deref()),
+        Some("quuxification"),
+        "rare query term should outrank ubiquitous syntax/shared terms; got {:?}",
+        hits.iter()
+            .map(|hit| {
+                format!(
+                    "{}:{:.3}:lex{:.3}",
+                    hit.chunk.symbol.as_deref().unwrap_or("-"),
+                    hit.score,
+                    hit.lexical
+                )
+            })
+            .collect::<Vec<_>>()
+    );
+
+    // IDF is a corpus statistic: narrowing the candidate set with a SQL
+    // filter must not recompute it over only the surviving rust chunks.
+    let unfiltered_lexical = hits
+        .iter()
+        .find(|hit| hit.chunk.symbol.as_deref() == Some("quuxification"))
+        .map(|hit| hit.lexical)
+        .unwrap();
+    let filtered = engine
+        .search(
+            "pub fn parse quuxification",
+            SearchOptions {
+                top_k: Some(10),
+                language: Some("rust".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let filtered_lexical = filtered
+        .iter()
+        .find(|hit| hit.chunk.symbol.as_deref() == Some("quuxification"))
+        .map(|hit| hit.lexical)
+        .unwrap();
+    assert!(
+        (filtered_lexical - unfiltered_lexical).abs() < 1e-6,
+        "filtered={filtered_lexical} unfiltered={unfiltered_lexical}"
+    );
+}
+
+#[tokio::test]
 async fn search_respects_top_k_and_max_per_file() {
     let dir = TempDir::new().unwrap();
     fs::create_dir_all(dir.path().join("src")).unwrap();

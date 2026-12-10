@@ -6,14 +6,14 @@ the bottom.
 
 ## Next
 
-1. **IDF-weighted lexical scoring** — weight query tokens by inverse
-   document frequency computed over indexed chunks at search time (df is
-   free; the provider can't do this because embeddings are context-free).
-   Motivated by the short-chunk cosine bias found by the golden benchmark
-   (MEMORY.md §5); should also damp ubiquitous tokens (`pub`, `fn`, `file`).
-   *Success criterion:* golden benchmark keeps or improves strict top-1
-   results, with at least one regression test showing a rare domain token
-   outranking ubiquitous syntax tokens; full gate stays green.
+1. **Benchmark and optimize search-time IDF** — add a repeatable search
+   latency benchmark on a pinned corpus, then use the measurement to choose
+   the cheapest correct optimization (parallel df scan, per-record query
+   overlap reuse, or a corpus lexicon cache). Ranking must remain bit-for-bit
+   deterministic between brute force and ANN.
+   *Success criterion:* benchmark committed with before/after numbers, golden
+   retrieval and ANN parity tests green, no speculative dependency or schema
+   change.
 2. **More grammars** — ruby, c#, php, kotlin, zig, swift, lua (each behind
    `lang-*`; update `langs.rs` + chunker tests + `coderag languages`).
    *Success criterion:* per-language chunker test asserting symbols found; docs_sync green.
@@ -39,12 +39,20 @@ the bottom.
   scripts for very large files (only worth it if profiling says so).
 - **Windows CI leg** — notify backends differ (ReadDirectoryChangesW); needs
   a smoke test.
-- **Benchmark suite** — `cargo bench`/criterion for chunking and search
-  latency on a pinned corpus; catches perf regressions, feeds the Footprint
-  scorecard.
 
 ## Done
 
+- 2026-12-10 — IDF-weighted lexical scoring: lexical coverage is now
+  normalized BM25-style inverse-document-frequency weighting over indexed
+  chunks, so rare identifiers outweigh ubiquitous syntax/shared terms while
+  remaining a `0..=1` explainable component. Corpus df is independent of SQL
+  filters and the ANN candidate pool; exact scans reuse loaded rows and subset
+  paths use a text-only store scan. Regression coverage proves a rare term
+  beats ubiquitous terms, filtered/unfiltered lexical scores remain identical,
+  golden retrieval passes, and ANN/brute-force parity is bit-exact. The parity
+  harness caught randomized `HashSet` iteration causing one-bit floating-point
+  differences, fixed by deterministic query-term ordering. Coverage is now
+  89.32% total lines; engine coverage rose to 87.77%.
 - 2026-12-10 — CLI + OpenAI coverage harness: hermetic binary integration
   tests now drive init/index/search/outline/status/config/languages over
   temp projects, including human and `--json` output, invalid invocations,
@@ -132,3 +140,4 @@ the bottom.
 | 2026-12-10 | 4 (32 default + 35 ann tests green incl. v1→v2 backfill; coverage unmeasured) | 4 (goldens + ANN parity unchanged; rollup context added but not yet measured as a retrieval feature) | 4 (clippy-clean; sqlite.rs is now the main hotspot alongside chunker) | 5 (docs_sync green; README/TODO/MEMORY updated) | 5 (library parse/outline APIs, hit rollups, CLI outline human+json) | 4 (no new deps; indexing now does a second tree-sitter parse per changed file) | 26 | Coverage still unmeasured → next action remains a coverage run; then assess outline retrieval value with golden queries |
 | 2026-12-10 (b) | 4 (39 default + 42 ann tests green; llvm-cov 76% total/~86% library lines, but CLI + OpenAI provider 0%) | 4 (goldens + ANN parity unchanged; rollup retrieval value still unmeasured) | 4 (clippy-clean; schema versioning now isolated in migrations.rs, chunker/sqlite remain hotspots) | 5 (docs_sync green; README/TODO/MEMORY/AGENTS updated) | 5 (migration is automatic inside existing open/index path; no CLI surface needed) | 4 (no new deps; migration cost is one small transaction on open) | 26 | Correctness coverage gaps are now measured → Next#1 CLI + OpenAI coverage harness |
 | 2026-12-10 (c) | 5 (48 unit/integration tests green in the llvm-cov run; 89.01% total lines, 75.55% CLI, 95.06% OpenAI provider; two CLI bugs fixed by coverage) | 4 (goldens unchanged; rollup retrieval value still unmeasured; short-chunk cosine bias still open) | 4 (clippy-clean; main.rs/chunker/sqlite remain hotspots) | 5 (docs_sync green; CLI tests are outside its current scan root — limitation recorded in MEMORY) | 5 (coverage exercises every non-watch CLI command in human/json modes) | 4 (no runtime deps added; tests reuse tempfile/serde_json already in tree) | 27 | Correctness gap closed; weakest-user-impact dimension is Retrieval → IDF-weighted lexical scoring promoted to Next#1 |
+| 2026-12-10 (d) | 5 (51 unit/integration tests green in the llvm-cov run plus doc tests; 89.32% total lines, 87.77% engine) | 5 (goldens green; rare-term IDF regression strict top-1; filtered df invariant; ANN/brute-force bit-exact) | 4 (clippy-clean; scoring helpers isolated, but engine remains a hotspot) | 5 (README/TODO/MEMORY updated; docs_sync green) | 5 (no CLI/config surface needed; existing weight now uses IDF semantics) | 3 (no new deps, but search-time df adds corpus tokenization work and latency is unmeasured) | 27 | Retrieval improved; Footprint is now weakest → benchmark and optimize search-time IDF |

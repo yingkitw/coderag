@@ -14,8 +14,8 @@
 //! ```
 //!
 //! Search embeds the query with the same provider and scores every chunk with
-//! a hybrid signal: `(1-w) * cosine + w * lexical` plus a small exact-symbol
-//! bonus, with a per-file diversity cap.
+//! a hybrid signal: `(1-w) * cosine + w * idf-weighted lexical coverage` plus
+//! a small exact-symbol bonus, with a per-file diversity cap.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -138,7 +138,7 @@ pub struct SearchHit {
     pub score: f32,
     /// Cosine similarity between query and chunk embeddings.
     pub cosine: f32,
-    /// Fraction of query tokens present in the chunk.
+    /// IDF-weighted fraction of query-term coverage present in the chunk.
     pub lexical: f32,
     /// The matched chunk.
     pub chunk: Chunk,
@@ -572,18 +572,32 @@ impl Engine {
         } else {
             self.store.all_records(dimensions)?
         };
-        if let Some(pattern) = &opts.path_glob {
-            let matcher = globset::Glob::new(pattern)
-                .map_err(|e| Error::Config(format!("invalid path glob {pattern:?}: {e}")))?
-                .compile_matcher();
+        let path_matcher = opts
+            .path_glob
+            .as_deref()
+            .map(|pattern| {
+                globset::Glob::new(pattern)
+                    .map_err(|e| Error::Config(format!("invalid path glob {pattern:?}: {e}")))
+                    .map(|glob| glob.compile_matcher())
+            })
+            .transpose()?;
+
+        let query_tokens: HashSet<String> = tokens::unique_tokens(query);
+        let weight = self.config.search.lexical_weight;
+        let document_frequency = corpus_query_document_frequency(
+            &self.store,
+            &records,
+            !ann_active && !sql_filters,
+            &query_tokens,
+        )?;
+
+        if let Some(matcher) = path_matcher {
             records.retain(|record| matcher.is_match(&record.chunk.path));
         }
         if records.is_empty() {
             return Ok(Vec::new());
         }
 
-        let query_tokens: HashSet<String> = tokens::unique_tokens(query);
-        let weight = self.config.search.lexical_weight;
         let max_per_file = opts
             .max_per_file
             .unwrap_or(self.config.search.max_per_file)
@@ -594,18 +608,17 @@ impl Engine {
             .into_par_iter()
             .map(|record| {
                 let cosine = cosine_similarity(&query_vec, &record.embedding);
-                let doc_tokens = tokens::unique_tokens(&format!(
-                    "{} {} {}",
-                    record.chunk.symbol.as_deref().unwrap_or(""),
-                    record.chunk.content,
-                    record.chunk.context
-                ));
-                let lexical = if query_tokens.is_empty() {
-                    0.0
-                } else {
-                    query_tokens.intersection(&doc_tokens).count() as f32
-                        / query_tokens.len() as f32
-                };
+                let doc_tokens = lexical_tokens(
+                    record.chunk.symbol.as_deref(),
+                    &record.chunk.content,
+                    &record.chunk.context,
+                );
+                let lexical = idf_weighted_lexical_score(
+                    &query_tokens,
+                    &doc_tokens,
+                    &document_frequency,
+                    total,
+                );
                 // Small exact-symbol bonus: queries naming a symbol rank it up.
                 let symbol_bonus = record
                     .chunk
@@ -698,6 +711,101 @@ impl Engine {
     }
 }
 
+fn corpus_query_document_frequency(
+    store: &SqliteStore,
+    records: &[SearchRecord],
+    records_cover_corpus: bool,
+    query_tokens: &HashSet<String>,
+) -> Result<HashMap<String, usize>> {
+    let mut document_frequency = HashMap::new();
+    if query_tokens.is_empty() {
+        return Ok(document_frequency);
+    }
+
+    // IDF is a corpus statistic, not a candidate statistic: SQL/ANN subsets
+    // need a separate text-only scan, while the exact scan already holds the
+    // whole corpus and can reuse it.
+    if records_cover_corpus {
+        for record in records {
+            let doc_tokens = lexical_tokens(
+                record.chunk.symbol.as_deref(),
+                &record.chunk.content,
+                &record.chunk.context,
+            );
+            observe_query_document_frequency(&mut document_frequency, &doc_tokens, query_tokens);
+        }
+    } else {
+        for text in store.lexical_document_texts()? {
+            let doc_tokens = tokens::unique_tokens(&text);
+            observe_query_document_frequency(&mut document_frequency, &doc_tokens, query_tokens);
+        }
+    }
+    Ok(document_frequency)
+}
+
+fn lexical_tokens(symbol: Option<&str>, content: &str, context: &str) -> HashSet<String> {
+    let mut out = tokens::unique_tokens(content);
+    out.extend(tokens::tokenize(context));
+    if let Some(symbol) = symbol {
+        out.extend(tokens::tokenize(symbol));
+    }
+    out
+}
+
+fn observe_query_document_frequency(
+    document_frequency: &mut HashMap<String, usize>,
+    doc_tokens: &HashSet<String>,
+    query_tokens: &HashSet<String>,
+) {
+    for token in query_tokens {
+        if !doc_tokens.contains(token) {
+            continue;
+        }
+        if let Some(count) = document_frequency.get_mut(token) {
+            *count += 1;
+        } else {
+            document_frequency.insert(token.clone(), 1);
+        }
+    }
+}
+
+/// BM25-style inverse document frequency. It stays positive for terms present
+/// in every document while making rare terms dominate the normalized lexical
+/// coverage score.
+fn inverse_document_frequency(df: usize, total_documents: usize) -> f32 {
+    let df = df as f32;
+    let total = total_documents as f32;
+    ((total - df + 0.5) / (df + 0.5) + 1.0).ln()
+}
+
+fn idf_weighted_lexical_score(
+    query_tokens: &HashSet<String>,
+    doc_tokens: &HashSet<String>,
+    document_frequency: &HashMap<String, usize>,
+    total_documents: usize,
+) -> f32 {
+    if query_tokens.is_empty() || total_documents == 0 {
+        return 0.0;
+    }
+    let mut numerator = 0.0;
+    let mut denominator = 0.0;
+    let mut ordered_tokens: Vec<&String> = query_tokens.iter().collect();
+    ordered_tokens.sort();
+    for token in ordered_tokens {
+        let df = document_frequency.get(token).copied().unwrap_or(0);
+        let idf = inverse_document_frequency(df, total_documents);
+        denominator += idf;
+        if doc_tokens.contains(token) {
+            numerator += idf;
+        }
+    }
+    if denominator <= f32::EPSILON {
+        0.0
+    } else {
+        numerator / denominator
+    }
+}
+
 fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
     let dot: f32 = a[..n].iter().zip(&b[..n]).map(|(x, y)| x * y).sum();
@@ -714,4 +822,48 @@ fn now_seconds() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idf_scores_rare_overlap_above_common_overlap() {
+        let query_tokens = tokens::unique_tokens("pub fn parse quuxification");
+        let common_doc = tokens::unique_tokens("pub fn parse() -> u64 { 0 }");
+        let rare_doc = tokens::unique_tokens("pub fn quuxification() -> u64 { 0 }");
+        let document_frequency = HashMap::from([
+            ("pub".to_string(), 7),
+            ("fn".to_string(), 7),
+            ("parse".to_string(), 6),
+            ("quuxification".to_string(), 1),
+        ]);
+
+        let common_score =
+            idf_weighted_lexical_score(&query_tokens, &common_doc, &document_frequency, 7);
+        let rare_score =
+            idf_weighted_lexical_score(&query_tokens, &rare_doc, &document_frequency, 7);
+
+        assert!(
+            rare_score > common_score + 0.5,
+            "rare={rare_score} common={common_score}"
+        );
+        assert!((0.0..=1.0).contains(&rare_score));
+    }
+
+    #[test]
+    fn idf_scoring_is_empty_safe() {
+        let empty = HashSet::new();
+        let doc = tokens::unique_tokens("pub fn parse() {}");
+        let frequencies = HashMap::new();
+        assert_eq!(
+            idf_weighted_lexical_score(&empty, &doc, &frequencies, 10),
+            0.0
+        );
+        assert_eq!(
+            idf_weighted_lexical_score(&doc, &empty, &frequencies, 0),
+            0.0
+        );
+    }
 }
