@@ -1,6 +1,6 @@
 [package]
 name = "coderag"
-description = "Retrieval engine for codebases: syntax-aware chunking, pluggable embeddings, and persistent vector search."
+description = "Retrieval engine for codebases: syntax-aware chunking, hierarchical symbol rollups, pluggable embeddings, and persistent vector search."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -176,6 +176,72 @@ async fn search_respects_top_k_and_max_per_file() {
 }
 
 #[tokio::test]
+async fn indexes_hierarchical_parent_rollups() {
+    let (dir, config) = setup_project();
+    let mut engine = Engine::open(dir.path(), config).unwrap();
+    engine.index(IndexOptions::default()).await.unwrap();
+
+    let root = engine
+        .file_outline("src/http.rs")
+        .unwrap()
+        .expect("http.rs outline");
+    assert!(root.rollup.contains("HttpRetryPolicy"));
+    let implementation = root
+        .children
+        .iter()
+        .find(|node| node.kind == "impl_item")
+        .expect("impl node");
+    assert!(implementation.rollup.contains("backoff_delay"));
+    assert!(implementation.rollup.contains("pub fn backoff_delay"));
+
+    let hits = engine
+        .search("http retry backoff delay", SearchOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        hits.iter().any(|hit| hit
+            .rollup
+            .as_deref()
+            .is_some_and(|rollup| rollup.contains("backoff_delay"))),
+        "expected at least one hit hydrated with a hierarchical rollup"
+    );
+}
+
+#[tokio::test]
+async fn unchanged_files_backfill_missing_outlines() {
+    let (dir, config) = setup_project();
+    {
+        let mut engine = Engine::open(dir.path(), config.clone()).unwrap();
+        engine.index(IndexOptions::default()).await.unwrap();
+    }
+
+    // Simulate an index created before outline nodes existed.
+    let conn = rusqlite::Connection::open(dir.path().join(".coderag/index.db")).unwrap();
+    conn.execute("DELETE FROM outline_nodes", []).unwrap();
+    conn.execute(
+        "UPDATE meta SET value = '1' WHERE key = 'format_version'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut engine = Engine::open(dir.path(), config).unwrap();
+    let report = engine.index(IndexOptions::default()).await.unwrap();
+    assert_eq!(report.files_unchanged, 2);
+    assert_eq!(report.outlines_backfilled, 2);
+    assert!(engine.file_outline("src/http.rs").unwrap().is_some());
+    let conn = rusqlite::Connection::open(dir.path().join(".coderag/index.db")).unwrap();
+    let version: String = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'format_version'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, "2");
+}
+
+#[tokio::test]
 async fn openai_provider_without_key_fails_clearly() {
     // Ensure the var is not set for this test process.
     std::env::remove_var("OPENAI_API_KEY");

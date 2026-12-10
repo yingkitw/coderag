@@ -292,7 +292,7 @@ impl Chunker {
                 }
                 let size = child.end_byte() - start;
                 if size <= self.opts.max_chunk_chars {
-                    let symbol = self.node_symbol(child, lang, src);
+                    let symbol = langs::symbol_name(child, lang, src);
                     out.push(Section {
                         start,
                         end: child.end_byte(),
@@ -323,7 +323,7 @@ impl Chunker {
     ) {
         let header = first_line_of(node, src);
         let combined = combine(headers, &header);
-        let symbol = self.node_symbol(node, lang, src);
+        let symbol = langs::symbol_name(node, lang, src);
 
         let mut nested: Vec<Section> = Vec::new();
         self.emit_sections(node, lang, src, &combined, &mut nested);
@@ -490,43 +490,6 @@ impl Chunker {
             s = e + 1;
         }
     }
-
-    /// Extracts a best-effort symbol name for a definition node.
-    fn node_symbol(&self, node: Node<'_>, lang: &LangDef, src: &str) -> Option<String> {
-        for field in lang.name_fields {
-            if let Some(name_node) = node.child_by_field_name(field) {
-                if is_name_like(name_node.kind()) {
-                    let text = &src[name_node.byte_range()];
-                    if text.len() <= 128 {
-                        return Some(text.to_string());
-                    }
-                }
-            }
-        }
-        // Depth-limited BFS for identifier-ish nodes (handles Go type specs,
-        // C declarators, TS interfaces, ...).
-        let mut frontier = vec![node];
-        for _ in 0..3 {
-            let mut next = Vec::new();
-            for current in &frontier {
-                let mut cursor = current.walk();
-                for child in current.children(&mut cursor) {
-                    if is_name_like(child.kind()) {
-                        let text = &src[child.byte_range()];
-                        if text.len() <= 128 {
-                            return Some(text.to_string());
-                        }
-                    }
-                    next.push(child);
-                }
-            }
-            if next.is_empty() {
-                return None;
-            }
-            frontier = next;
-        }
-        None
-    }
 }
 
 const ATTACHABLE: &[&str] = &[
@@ -537,18 +500,6 @@ const ATTACHABLE: &[&str] = &[
     "decorator",
     "decorator_item",
 ];
-
-fn is_name_like(kind: &str) -> bool {
-    matches!(
-        kind,
-        "identifier"
-            | "type_identifier"
-            | "field_identifier"
-            | "property_identifier"
-            | "nested_identifier"
-            | "name"
-    )
-}
 
 fn combine(a: &str, b: &str) -> String {
     match (a.is_empty(), b.is_empty()) {

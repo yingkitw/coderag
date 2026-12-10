@@ -29,12 +29,13 @@ use crate::chunking::{Chunk, ChunkOptions, Chunker};
 use crate::config::CodeRagConfig;
 use crate::embedding::{provider_from_config, EmbeddingProvider};
 use crate::error::{Error, Result};
+use crate::outline::CodeNode;
 use crate::store::SearchRecord;
 use crate::store::SqliteStore;
 use crate::tokens;
 
 /// Version of the on-disk index format.
-pub const INDEX_FORMAT_VERSION: &str = "1";
+pub const INDEX_FORMAT_VERSION: &str = "2";
 
 /// Live progress events emitted during [`Engine::index`].
 #[derive(Debug, Clone)]
@@ -92,6 +93,8 @@ pub struct IndexReport {
     pub files_skipped_large: usize,
     /// Files skipped for not being valid UTF-8.
     pub files_skipped_binary: usize,
+    /// Unchanged files whose hierarchical outlines were backfilled.
+    pub outlines_backfilled: usize,
     /// Chunks currently stored for the re-indexed files.
     pub chunks_indexed: usize,
     /// Chunks sent through the embedding provider this run.
@@ -139,6 +142,9 @@ pub struct SearchHit {
     pub lexical: f32,
     /// The matched chunk.
     pub chunk: Chunk,
+    /// Hierarchical rollup relevant to this hit, when the outline is indexed.
+    /// Parent nodes contain the summaries of their direct children.
+    pub rollup: Option<String>,
 }
 
 /// Snapshot of index state for `coderag status`.
@@ -266,6 +272,20 @@ impl Engine {
                         .meta_set("created_at", &now_seconds().to_string())?;
                     return Ok(true);
                 }
+                match self.store.meta_get("format_version")?.as_deref() {
+                    // v1 → v2 is additive: SqliteStore::open creates the
+                    // outline_nodes table and the indexing pass below
+                    // backfill-migrates unchanged files without re-embedding.
+                    None | Some("1") => self
+                        .store
+                        .meta_set("format_version", INDEX_FORMAT_VERSION)?,
+                    Some(version) if version != INDEX_FORMAT_VERSION => {
+                        return Err(Error::Config(format!(
+                            "unsupported index format version {version}; expected {INDEX_FORMAT_VERSION}"
+                        )));
+                    }
+                    Some(_) => {}
+                }
                 Ok(false)
             }
         }
@@ -381,6 +401,20 @@ impl Engine {
                     let new_hash = blake3::hash(&bytes);
                     if new_hash.as_bytes() == hash.as_slice() {
                         report.files_unchanged += 1;
+                        if !self.store.has_outline(&candidate.rel)? {
+                            if let Ok(src) = String::from_utf8(bytes) {
+                                match crate::outline::parse_file(&candidate.rel, &src) {
+                                    Ok(outline) => {
+                                        self.store
+                                            .replace_file_outline(&candidate.rel, &outline.root)?;
+                                        report.outlines_backfilled += 1;
+                                    }
+                                    Err(err) => report
+                                        .errors
+                                        .push(format!("{}: outline failed: {err}", candidate.rel)),
+                                }
+                            }
+                        }
                     } else {
                         report.files_changed += 1;
                         pending.push(candidate);
@@ -401,6 +435,7 @@ impl Engine {
         }
         let mut flat: Vec<PendingChunk> = Vec::new();
         let mut new_hashes: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut outlines: HashMap<String, CodeNode> = HashMap::new();
         for candidate in pending {
             let path = self.root.join(&candidate.rel);
             let bytes = match std::fs::read(&path) {
@@ -423,6 +458,14 @@ impl Engine {
                     continue;
                 }
             };
+            match crate::outline::parse_file(&candidate.rel, &src) {
+                Ok(outline) => {
+                    outlines.insert(candidate.rel.clone(), outline.root);
+                }
+                Err(err) => report
+                    .errors
+                    .push(format!("{}: outline failed: {err}", candidate.rel)),
+            }
             match self.chunker.chunk(&candidate.rel, &src) {
                 Ok(chunks) => {
                     for chunk in chunks {
@@ -495,8 +538,13 @@ impl Engine {
         for rel in order {
             let (size, entries) = by_file.remove(&rel).expect("just inserted");
             let hash = new_hashes.get(&rel).cloned().unwrap_or_default();
-            self.store
-                .replace_file_chunks(&rel, &hash, size, &entries)?;
+            self.store.replace_file_chunks_with_outline(
+                &rel,
+                &hash,
+                size,
+                &entries,
+                outlines.get(&rel),
+            )?;
             report.chunks_indexed += entries.len();
         }
 
@@ -613,12 +661,26 @@ impl Engine {
                 cosine,
                 lexical,
                 chunk: record.chunk,
+                rollup: None,
             });
             if hits.len() >= top_k {
                 break;
             }
         }
+        for hit in &mut hits {
+            hit.rollup = self.store.rollup_for_span(
+                &hit.chunk.path,
+                hit.chunk.start_line,
+                hit.chunk.end_line,
+            )?;
+        }
         Ok(hits)
+    }
+
+    /// Loads the hierarchical outline for an indexed file. The root is the
+    /// synthetic file node; parent rollups contain direct child summaries.
+    pub fn file_outline(&self, path: &str) -> Result<Option<CodeNode>> {
+        self.store.outline_for_file(path)
     }
 
     /// Returns a snapshot of index state.
@@ -636,7 +698,10 @@ impl Engine {
                 .store
                 .meta_get("created_at")?
                 .and_then(|s| s.parse::<i64>().ok()),
-            format_version: INDEX_FORMAT_VERSION.to_string(),
+            format_version: self
+                .store
+                .meta_get("format_version")?
+                .unwrap_or_else(|| INDEX_FORMAT_VERSION.to_string()),
             ann_available: self.store.ann_available(),
         })
     }

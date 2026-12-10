@@ -1,7 +1,8 @@
 //! # coderag
 //!
 //! Retrieval engine for codebases: **syntax-aware chunking → pluggable
-//! embeddings → persistent hybrid search**.
+//! embeddings → persistent hybrid search**, plus hierarchical symbol outlines
+//! whose parent nodes retain direct-child summaries for RAG navigation.
 //!
 //! The crate is deliberately boring where it can be (SQLite, brute-force
 //! cosine) and clever only where it pays off (tree-sitter chunking that
@@ -32,9 +33,10 @@
 //! | Module | Responsibility |
 //! |---|---|
 //! | [`chunking`] | tree-sitter definition-aware chunker |
+//! | [`outline`] | hierarchical symbol tree with parent rollups |
 //! | [`langs`] | grammar registry, feature-gated per language |
 //! | [`embedding`] | `EmbeddingProvider` trait, offline + OpenAI-compatible backends |
-//! | [`store`] | SQLite persistence for files, chunks, vectors |
+//! | [`store`] | SQLite persistence for files, chunks, vectors, outlines |
 //! | [`engine`] | incremental indexing pipeline + hybrid search |
 //! | [`config`] | `.coderag/config.toml` |
 //! | [`tokens`] | identifier-aware tokenizer shared by scorer + local backend |
@@ -51,6 +53,7 @@ pub mod embedding;
 pub mod engine;
 pub mod error;
 pub mod langs;
+pub mod outline;
 pub mod store;
 pub mod tokens;
 
@@ -61,6 +64,7 @@ pub use engine::{
     StatusReport,
 };
 pub use error::{Error, Result};
+pub use outline::{parse_file as parse_outline, CodeNode, FileOutline};
 
 /// Names of the languages compiled into this build.
 pub fn supported_languages() -> Vec<&'static str> {

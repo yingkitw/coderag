@@ -11,7 +11,7 @@
 
 use std::sync::OnceLock;
 
-use tree_sitter::Language;
+use tree_sitter::{Language, Node};
 
 /// Static description of one supported language.
 pub struct LangDef {
@@ -39,6 +39,55 @@ impl LangDef {
     pub fn is_container(&self, kind: &str) -> bool {
         self.containers.contains(&kind)
     }
+}
+
+/// Extracts a best-effort symbol name for a definition node.
+pub(crate) fn symbol_name(node: Node<'_>, lang: &LangDef, src: &str) -> Option<String> {
+    for field in lang.name_fields {
+        if let Some(name_node) = node.child_by_field_name(field) {
+            if is_name_like(name_node.kind()) {
+                let text = &src[name_node.byte_range()];
+                if text.len() <= 128 {
+                    return Some(text.to_string());
+                }
+            }
+        }
+    }
+    // Depth-limited BFS for identifier-ish nodes (handles Go type specs,
+    // C declarators, TS interfaces, ...).
+    let mut frontier = vec![node];
+    for _ in 0..3 {
+        let mut next = Vec::new();
+        for current in &frontier {
+            let mut cursor = current.walk();
+            for child in current.children(&mut cursor) {
+                if is_name_like(child.kind()) {
+                    let text = &src[child.byte_range()];
+                    if text.len() <= 128 {
+                        return Some(text.to_string());
+                    }
+                }
+                next.push(child);
+            }
+        }
+        if next.is_empty() {
+            return None;
+        }
+        frontier = next;
+    }
+    None
+}
+
+fn is_name_like(kind: &str) -> bool {
+    matches!(
+        kind,
+        "identifier"
+            | "type_identifier"
+            | "field_identifier"
+            | "property_identifier"
+            | "nested_identifier"
+            | "name"
+    )
 }
 
 /// Returns the registry of all languages compiled into this build.

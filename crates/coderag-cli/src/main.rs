@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
 use coderag::engine::{Engine, IndexOptions, Progress, SearchOptions};
-use coderag::{CodeRagConfig, ProviderKind};
+use coderag::{CodeNode, CodeRagConfig, ProviderKind};
 use notify::Watcher;
 
 #[derive(Parser, Debug)]
@@ -91,6 +91,14 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Print the hierarchical symbol outline of an indexed file.
+    Outline {
+        /// File path, relative to the project root (or inside it).
+        path: String,
+        /// Output JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Show index status.
     Status {
         /// Output JSON.
@@ -163,6 +171,7 @@ async fn run(cli: Cli) -> Result<()> {
             };
             search(&project, query, opts, full, json).await
         }
+        Command::Outline { path, json } => outline(&project, &path, json),
         Command::Status { json } => status(&project, json),
         Command::Watch { debounce_ms } => watch(&project, debounce_ms).await,
         Command::Config { json } => print_config(&project, json),
@@ -307,6 +316,9 @@ async fn index(project: &Path, rebuild: bool, json: bool) -> Result<()> {
     if report.files_skipped_binary > 0 {
         println!("  skipped (non-utf8)     : {}", report.files_skipped_binary);
     }
+    if report.outlines_backfilled > 0 {
+        println!("  outlines backfilled   : {}", report.outlines_backfilled);
+    }
     for err in &report.errors {
         eprintln!("  error: {err}");
     }
@@ -338,6 +350,9 @@ async fn search(
             "{:.3}  {}:{}-{}  {}  [{}]",
             hit.score, chunk.path, chunk.start_line, chunk.end_line, symbol, chunk.language
         );
+        if let Some(rollup) = &hit.rollup {
+            println!("  outline: {}", truncate_chars(rollup, 180));
+        }
         let preview: Vec<&str> = chunk
             .content
             .lines()
@@ -356,6 +371,62 @@ async fn search(
         println!();
     }
     Ok(())
+}
+
+fn outline(project: &Path, path: &str, json: bool) -> Result<()> {
+    let engine = load_engine(project)?;
+    let rel = normalize_project_path(project, path);
+    let Some(root) = engine.file_outline(&rel)? else {
+        bail!("no indexed outline for {rel} — run `coderag index` first");
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&root)?);
+        return Ok(());
+    }
+    print_outline_node(&root);
+    Ok(())
+}
+
+fn normalize_project_path(project: &Path, path: &str) -> String {
+    let input = Path::new(path);
+    let rel = if input.is_absolute() {
+        input.strip_prefix(project).unwrap_or(input)
+    } else {
+        input
+    };
+    rel.to_string_lossy()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string()
+}
+
+fn print_outline_node(node: &CodeNode) {
+    let indent = "  ".repeat(node.depth as usize);
+    let text = if node.children.is_empty() {
+        &node.summary
+    } else {
+        &node.rollup
+    };
+    println!(
+        "{indent}{} [{}:{}-{}] — {}",
+        node.name,
+        node.kind,
+        node.start_line,
+        node.end_line,
+        truncate_chars(text, 240)
+    );
+    for child in &node.children {
+        print_outline_node(child);
+    }
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(3)).collect();
+    out.push_str("...");
+    out
 }
 
 fn status(project: &Path, json: bool) -> Result<()> {

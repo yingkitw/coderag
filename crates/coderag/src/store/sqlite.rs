@@ -14,6 +14,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::chunking::Chunk;
 use crate::error::{Error, Result};
+use crate::outline::CodeNode;
 
 #[cfg(feature = "ann")]
 use super::ann;
@@ -75,7 +76,23 @@ impl SqliteStore {
                 context   TEXT NOT NULL DEFAULT '',
                 embedding BLOB NOT NULL
              );
-             CREATE INDEX IF NOT EXISTS ix_chunks_path ON chunks(path);",
+             CREATE INDEX IF NOT EXISTS ix_chunks_path ON chunks(path);
+             CREATE TABLE IF NOT EXISTS outline_nodes(
+                id          TEXT PRIMARY KEY,
+                path        TEXT NOT NULL REFERENCES files(path) ON DELETE CASCADE,
+                parent_id   TEXT,
+                symbol_path TEXT NOT NULL,
+                name        TEXT NOT NULL,
+                kind        TEXT NOT NULL,
+                start_line  INTEGER NOT NULL,
+                end_line    INTEGER NOT NULL,
+                depth       INTEGER NOT NULL,
+                ordinal     INTEGER NOT NULL,
+                summary     TEXT NOT NULL,
+                rollup      TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS ix_outline_nodes_path ON outline_nodes(path);
+             CREATE INDEX IF NOT EXISTS ix_outline_nodes_parent ON outline_nodes(parent_id);",
         )?;
         Ok(Self {
             conn,
@@ -243,6 +260,19 @@ impl SqliteStore {
         size: u64,
         entries: &[(Chunk, Vec<f32>)],
     ) -> Result<()> {
+        self.replace_file_chunks_with_outline(path, hash, size, entries, None)
+    }
+
+    /// Atomically replaces a file's chunks, file row, and hierarchical
+    /// outline nodes in one transaction.
+    pub fn replace_file_chunks_with_outline(
+        &mut self,
+        path: &str,
+        hash: &[u8],
+        size: u64,
+        entries: &[(Chunk, Vec<f32>)],
+        outline: Option<&CodeNode>,
+    ) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT INTO files(path, hash, size, chunks, indexed_at)
@@ -304,8 +334,125 @@ impl SqliteStore {
                 ann::insert_entry(&tx, chunk.id, embedding)?;
             }
         }
+        tx.execute("DELETE FROM outline_nodes WHERE path = ?1", params![path])?;
+        if let Some(root) = outline {
+            insert_outline_node(&tx, root)?;
+        }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Replaces only the hierarchical outline for an already indexed file.
+    /// Used to backfill outline nodes in indexes created before they existed,
+    /// without re-embedding unchanged chunks.
+    pub fn replace_file_outline(&mut self, path: &str, root: &CodeNode) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM outline_nodes WHERE path = ?1", params![path])?;
+        insert_outline_node(&tx, root)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Whether outline nodes already exist for a file.
+    pub fn has_outline(&self, path: &str) -> Result<bool> {
+        let count = self.conn.query_row(
+            "SELECT COUNT(*) FROM outline_nodes WHERE path = ?1",
+            params![path],
+            |row| row.get::<_, i64>(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    /// Loads the stored hierarchical outline for one indexed file.
+    pub fn outline_for_file(&self, path: &str) -> Result<Option<CodeNode>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, parent_id, symbol_path, name, kind, start_line, end_line, depth, ordinal, summary, rollup
+             FROM outline_nodes WHERE path = ?1 ORDER BY depth, ordinal",
+        )?;
+        let rows = stmt
+            .query_map(params![path], |row| {
+                Ok(OutlineRow {
+                    id: row.get(0)?,
+                    parent_id: row.get(1)?,
+                    symbol_path: row.get(2)?,
+                    name: row.get(3)?,
+                    kind: row.get(4)?,
+                    start_line: row.get::<_, i64>(5)?.max(1) as u32,
+                    end_line: row.get::<_, i64>(6)?.max(1) as u32,
+                    depth: row.get::<_, i64>(7)?.max(0) as u32,
+                    ordinal: row.get::<_, i64>(8)?.max(0) as u32,
+                    summary: row.get(9)?,
+                    rollup: row.get(10)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let Some(root) = rows.iter().find(|row| row.parent_id.is_none()) else {
+            return Ok(None);
+        };
+        Ok(Some(build_outline_node(root, &rows, path)))
+    }
+
+    /// Finds the most useful hierarchical rollup for a source span: the
+    /// innermost overlapping node's rollup when it has children, otherwise its
+    /// parent's rollup. Falls back to the file rollup for top-level spans.
+    /// Overlap (not containment) is deliberate because chunk spans can include
+    /// leading comments that outline nodes do not.
+    pub fn rollup_for_span(
+        &self,
+        path: &str,
+        start_line: u32,
+        end_line: u32,
+    ) -> Result<Option<String>> {
+        let node = self
+            .conn
+            .query_row(
+                "SELECT id, parent_id, rollup FROM outline_nodes
+                 WHERE path = ?1 AND kind != 'file' AND start_line <= ?3 AND end_line >= ?2
+                 ORDER BY depth DESC, (end_line - start_line) ASC LIMIT 1",
+                params![path, start_line as i64, end_line as i64],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        if let Some((id, parent_id, rollup)) = node {
+            let children = self.conn.query_row(
+                "SELECT COUNT(*) FROM outline_nodes WHERE parent_id = ?1",
+                params![id],
+                |row| row.get::<_, i64>(0),
+            )?;
+            if children > 0 {
+                return Ok(Some(rollup));
+            }
+            if let Some(parent_id) = parent_id {
+                let parent_rollup = self
+                    .conn
+                    .query_row(
+                        "SELECT rollup FROM outline_nodes WHERE id = ?1",
+                        params![parent_id],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?;
+                if parent_rollup.is_some() {
+                    return Ok(parent_rollup);
+                }
+            }
+            return Ok(Some(rollup));
+        }
+
+        self.conn
+            .query_row(
+                "SELECT rollup FROM outline_nodes WHERE path = ?1 AND parent_id IS NULL",
+                params![path],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(Error::from)
     }
 
     /// Loads every chunk with its embedding (search input).
@@ -409,9 +556,79 @@ impl SqliteStore {
         #[cfg(feature = "ann")]
         ann::clear(&self.conn)?;
         let tx = self.conn.transaction()?;
-        tx.execute_batch("DELETE FROM chunks; DELETE FROM files; DELETE FROM meta;")?;
+        tx.execute_batch(
+            "DELETE FROM outline_nodes; DELETE FROM chunks; DELETE FROM files; DELETE FROM meta;",
+        )?;
         tx.commit()?;
         Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct OutlineRow {
+    id: String,
+    parent_id: Option<String>,
+    symbol_path: String,
+    name: String,
+    kind: String,
+    start_line: u32,
+    end_line: u32,
+    depth: u32,
+    ordinal: u32,
+    summary: String,
+    rollup: String,
+}
+
+fn insert_outline_node(tx: &rusqlite::Transaction<'_>, node: &CodeNode) -> Result<()> {
+    tx.execute(
+        "INSERT INTO outline_nodes(
+            id, path, parent_id, symbol_path, name, kind, start_line, end_line,
+            depth, ordinal, summary, rollup
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            node.id,
+            node.path,
+            node.parent_id,
+            node.symbol_path,
+            node.name,
+            node.kind,
+            node.start_line as i64,
+            node.end_line as i64,
+            node.depth as i64,
+            node.ordinal as i64,
+            node.summary,
+            node.rollup,
+        ],
+    )?;
+    for child in &node.children {
+        insert_outline_node(tx, child)?;
+    }
+    Ok(())
+}
+
+fn build_outline_node(row: &OutlineRow, rows: &[OutlineRow], path: &str) -> CodeNode {
+    let mut child_rows: Vec<&OutlineRow> = rows
+        .iter()
+        .filter(|candidate| candidate.parent_id.as_deref() == Some(row.id.as_str()))
+        .collect();
+    child_rows.sort_by_key(|child| child.ordinal);
+    CodeNode {
+        id: row.id.clone(),
+        parent_id: row.parent_id.clone(),
+        path: path.to_string(),
+        symbol_path: row.symbol_path.clone(),
+        name: row.name.clone(),
+        kind: row.kind.clone(),
+        start_line: row.start_line,
+        end_line: row.end_line,
+        depth: row.depth,
+        ordinal: row.ordinal,
+        summary: row.summary.clone(),
+        rollup: row.rollup.clone(),
+        children: child_rows
+            .into_iter()
+            .map(|child| build_outline_node(child, rows, path))
+            .collect(),
     }
 }
 
@@ -516,5 +733,56 @@ mod tests {
             )
             .unwrap();
         assert!(store.all_records(8).is_err());
+    }
+
+    #[test]
+    fn roundtrips_outline_nodes_and_rollups() {
+        let src = r#"/// Retry policy for HTTP requests.
+pub struct HttpRetryPolicy {
+    pub max_attempts: u32,
+}
+
+impl HttpRetryPolicy {
+    /// Computes the delay for one retry attempt.
+    pub fn backoff_delay(&self, attempt: u32) -> u64 {
+        1u64 << attempt.min(self.max_attempts)
+    }
+
+    pub fn should_retry(&self, attempt: u32) -> bool {
+        attempt < self.max_attempts
+    }
+}
+"#;
+        let outline = crate::outline::parse_file("a.rs", src).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = SqliteStore::open(&dir.path().join("t.db")).unwrap();
+        #[cfg(feature = "ann")]
+        store.enable_ann(2).unwrap();
+        let entries = vec![(sample_chunk("a.rs", src, 3), vec![1.0f32, 0.0])];
+        store
+            .replace_file_chunks_with_outline("a.rs", &[1], 100, &entries, Some(&outline.root))
+            .unwrap();
+
+        assert!(store.has_outline("a.rs").unwrap());
+        let stored = store.outline_for_file("a.rs").unwrap().unwrap();
+        let implementation = stored
+            .children
+            .iter()
+            .find(|node| node.kind == "impl_item")
+            .expect("impl node");
+        assert!(implementation.rollup.contains("backoff_delay"));
+        assert!(implementation.rollup.contains("should_retry"));
+
+        let method = &implementation.children[0];
+        let commented_start = method.start_line.saturating_sub(1);
+        let rollup = store
+            .rollup_for_span("a.rs", commented_start, method.end_line)
+            .unwrap()
+            .expect("parent rollup");
+        assert!(rollup.contains("backoff_delay"));
+        assert!(rollup.contains("should_retry"));
+
+        store.remove_file("a.rs").unwrap();
+        assert!(!store.has_outline("a.rs").unwrap());
     }
 }

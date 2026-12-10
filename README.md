@@ -1,12 +1,13 @@
 # coderag
 
 **Retrieval engine for codebases.** Syntax-aware chunking → pluggable
-embeddings → persistent hybrid search, packaged as a Rust library and a CLI.
+embeddings → persistent hybrid search, plus hierarchical symbol outlines,
+packaged as a Rust library and a CLI.
 
-It runs fully offline out of the box (deterministic local embeddings, zero
-network) and upgrades to any OpenAI-compatible embedding API with one flag.
-Indexes are incremental (content-hash keyed), gitignore-aware, and stored in a
-single SQLite file.
+It runs fully offline out of the box (deterministic local embeddings and
+structural summaries, zero network) and upgrades to any OpenAI-compatible
+embedding API with one flag. Indexes are incremental (content-hash keyed),
+gitignore-aware, and stored in a single SQLite file.
 
 ```
 $ coderag init && coderag index
@@ -16,6 +17,7 @@ indexed 19 files: 15 new, 0 changed, 0 unchanged, 0 removed
 
 $ coderag search "cosine similarity between query and chunk vectors"
 0.484  crates/coderag/src/engine.rs:120-129  SearchHit  [rust]
+  outline: File `engine.rs` with 15 top-level symbols: ... — Children: ...
   │ pub struct SearchHit {
   │     /// Final blended score in `0.0..=1.0` (approximately).
   ...
@@ -33,6 +35,11 @@ coderag treats retrieval as an engineering problem:
   stay attached to what they document, the file preamble (imports, module
   docs) rides along on every chunk, and *no code is silently dropped* —
   leftover spans become explicit `block` chunks.
+- **Parents know their children.** Every file is also parsed into a symbol
+  tree. Each node gets a deterministic structural summary, and each parent
+  stores a rollup of its direct children's summaries — read one level up and
+  you learn what the next level down does. Search hits carry the relevant
+  rollup as RAG context, and `coderag outline` exposes the whole tree.
 - **Indexing is incremental.** Every file is blake3-hashed and diffed against
   the store: unchanged files cost nothing, edits re-embed only the edited
   file's chunks, deletions are cascaded. A no-op `coderag index` run is
@@ -51,9 +58,10 @@ coderag treats retrieval as an engineering problem:
 Cargo.toml                 workspace
 crates/coderag             the library
   src/chunking.rs            tree-sitter definition-aware chunker
+  src/outline.rs             hierarchical symbol tree + structural rollups
   src/langs.rs               grammar registry (feature-gated per language)
   src/embedding/             provider trait + local & openai backends
-  src/store/sqlite.rs        SQLite persistence (files, chunks, vectors)
+  src/store/sqlite.rs        SQLite persistence (files, chunks, vectors, outlines)
   src/engine.rs              incremental pipeline + hybrid search
   src/config.rs              .coderag/config.toml
   src/tokens.rs              identifier-aware tokenizer
@@ -64,9 +72,10 @@ crates/coderag-cli         the `coderag` binary
 
 | Command | What it does |
 |---|---|
-| `coderag init [--provider local\|openai] [--model M] [--dim N]` | create `.coderag/` (config + empty index) |
+| `coderag init [--provider local\|openai] [--model M] [--dimensions N]` | create `.coderag/` (config + empty index) |
 | `coderag index [--rebuild] [--json]` | incremental index pass |
-| `coderag search QUERY [-k N] [--max-per-file N] [--min-score F] [--full] [--json]` | hybrid search |
+| `coderag search QUERY [-k N] [--max-per-file N] [--min-score F] [--full] [--json]` | hybrid search; hits include hierarchical rollup context |
+| `coderag outline PATH [--json]` | print a file's symbol tree; parent lines include child summaries |
 | `coderag status [--json]` | files, chunks, languages, provider signature, db size |
 | `coderag watch` | re-index on change (debounced, ignores `.coderag/`, `target/`, ...) |
 | `coderag config [--json]` | effective configuration |
@@ -106,6 +115,29 @@ The index records a provider signature (`provider:model:dimensions`); opening
 an index built with a different setup fails fast with a `--rebuild` hint
 instead of silently mixing vector spaces.
 
+### Hierarchical outlines and rollups
+
+Alongside flat retrieval chunks, coderag stores a tree of definitions per
+file. The tree is deterministic and offline: summaries are structural (kind,
+name, signature, first doc sentence, size), not LLM-written. A parent's
+`rollup` is its own summary followed by the summaries of its direct children.
+
+```console
+$ coderag outline crates/coderag/src/engine.rs
+engine.rs [file:1-719] — File `engine.rs` with 15 top-level symbols: ... — Children: ...
+  Engine [struct_item:170-176] — Type `Engine` — pub struct Engine — 7 lines
+  impl Engine [impl_item:178-...] — Impl `Engine` — ... — Children: open: ..., search: ...
+```
+
+`coderag outline --json` exposes stable node ids, parent ids, line ranges,
+summaries, rollups, and children for agents. In the library, use
+`Engine::file_outline(path)` for an indexed file or
+`coderag::parse_outline(path, source)` to parse source directly. Search hits
+include `rollup` when an outline is available, so a RAG caller receives the
+surrounding parent context without a second lookup. Indexes created before
+format v2 are migrated additively: the next `coderag index` backfills outlines
+for unchanged files without re-embedding them.
+
 ### sqlite-vec candidate mirror (optional feature)
 
 Build the CLI/library with `--features ann` to route unfiltered queries
@@ -133,7 +165,7 @@ behind the same seam.
 
 ```console
 $ export OPENAI_API_KEY=sk-...
-$ coderag init --provider openai --dim 1536 --force
+$ coderag init --provider openai --dimensions 1536 --force
 $ coderag index --rebuild
 ```
 
@@ -188,6 +220,10 @@ compile a slim binary. `coderag languages` lists what your binary has.
   hermetic. For real semantic retrieval, use the OpenAI provider.
 - Chunking is heuristic around the edges (anonymous functions, giant match
   arms), but it never loses bytes and never splits mid-line.
+- Outline summaries are **structural**, not model-written: they are excellent
+  for navigation and cheap context, but they do not infer intent beyond the
+  signature and first doc sentence. LLM-written summaries are a possible
+  future provider seam.
 
 ## Development
 

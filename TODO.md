@@ -6,11 +6,12 @@ the bottom.
 
 ## Next
 
-1. **Index migrations** — `format_version` bump path: schema diff runner so
-   old `index.db` files upgrade in place instead of demanding `--rebuild`
-   for benign changes (e.g. adding an indexed column, the `vchunks`
-   companion table).
-   *Success criterion:* migration test: v1 db opens and serves correct results after upgrade.
+1. **Index migrations** — generalize the `format_version` migration path into
+   a schema diff runner so future old `index.db` files upgrade in place
+   instead of demanding `--rebuild` for benign changes (e.g. adding an
+   indexed column, the `vchunks` companion table). The v1→v2 outline migration
+   is now the concrete reference pattern.
+   *Success criterion:* migration test: v2 db opens and serves correct results after a future benign upgrade.
 2. **More grammars** — ruby, c#, php, kotlin, zig, swift, lua (each behind
    `lang-*`; update `langs.rs` + chunker tests + `coderag languages`).
    *Success criterion:* per-language chunker test asserting symbols found; docs_sync green.
@@ -33,8 +34,9 @@ the bottom.
 - **Cross-encoder reranker** — rerank top-50 hybrid hits (feature-gated).
 - **Per-provider embedding cache** — key embeddings by blake3(chunk_id +
   provider:model:dim) so switching providers back and forth doesn't re-bill.
-- **Repo-map summaries** — one LLM-or-heuristic summary chunk per file/dir as
-  extra retrieval signal for "where does X live" queries.
+- **LLM-written outline summaries** — optional chat-provider seam that upgrades
+  deterministic structural node summaries/rollups without changing the tree or
+  storage format.
 - **Query language** — quoted phrases, `symbol:foo`, negation in the query box.
 - **Incremental tree editing** — reuse previous tree-sitter trees via edit
   scripts for very large files (only worth it if profiling says so).
@@ -46,6 +48,15 @@ the bottom.
 
 ## Done
 
+- 2026-12-10 — Hierarchical symbol outlines + parent rollups: every indexed
+  file is parsed into a nested definition tree; nodes carry deterministic
+  structural summaries and parents store direct-child rollups (ported from
+  coderag-web's core RAG idea). Persisted in the additive index format v2
+  `outline_nodes` table with transactional replacement, v1 backfill without
+  re-embedding, `Engine::file_outline` / `coderag::parse_outline`, a
+  `coderag outline` CLI command, and search hits hydrated with relevant
+  rollup context. Tests cover nested parents, storage round-trips/cascade,
+  search hydration, and v1→v2 backfill migration.
 - 2026-11-15 — Release: `coderag 0.1.0` published to crates.io (Apache-2.0,
   verified from a scratch consumer project: add → index → search). The CLI
   crate is repo-only (`publish = false`); its 0.1.0 upload was removed by
@@ -101,3 +112,4 @@ the bottom.
 | 2026-11-15 (d) | 4 (27 default + 30 ann tests green, coverage unmeasured) | 4 (same as (c); ANN parity proven on goldens, 0.94 recall on synthetic documented) | 4 (clippy-clean on both feature sets; one audited unsafe site) | 5 (docs_sync enforced; CI covers feature matrix) | 5 (filters, --no-ann, ann line in status) | 4 (default build unchanged: sqlite-vec fully optional; ann build +1 C dep) | 26 | Coverage measurement (llvm-cov) is the un-run evidence → next: run it, then act on the weakest measured dimension |
 | 2026-11-15 (e) | 4 (unchanged; gate re-run green post-housekeeping) | 4 (unchanged) | 4 (unchanged) | 5 (docs_sync enforced locally; NOTE: hosted CI removed — gate is a pre-push manual step now, slight regression in enforcement) | 5 (unchanged) | 4 (unchanged) | 26 | Docs enforcement weakened by CI removal → compensate: run the full gate (Step 3) before every push; revisit hosted CI if lapses occur |
 | 2026-11-15 (f) | 4 (unchanged; 27 default + 30 ann tests green) | 4 (unchanged) | 4 (unchanged) | 5 (license/install docs accurate; library published and consumer-verified) | 5 (unchanged) | 4 (crates.io carries the library only; CLI build-from-repo) | 26 | Coverage still unmeasured → next action remains a coverage run, then the weakest measured dimension |
+| 2026-12-10 | 4 (32 default + 35 ann tests green incl. v1→v2 backfill; coverage unmeasured) | 4 (goldens + ANN parity unchanged; rollup context added but not yet measured as a retrieval feature) | 4 (clippy-clean; sqlite.rs is now the main hotspot alongside chunker) | 5 (docs_sync green; README/TODO/MEMORY updated) | 5 (library parse/outline APIs, hit rollups, CLI outline human+json) | 4 (no new deps; indexing now does a second tree-sitter parse per changed file) | 26 | Coverage still unmeasured → next action remains a coverage run; then assess outline retrieval value with golden queries |
