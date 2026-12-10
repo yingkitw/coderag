@@ -419,10 +419,22 @@ impl SqliteStore {
     /// without embeddings. Search uses this for corpus-wide document frequency
     /// when the candidate path only hydrates a subset of chunks.
     pub fn lexical_document_texts(&self) -> Result<Vec<String>> {
+        Ok(self
+            .lexical_document_rows()?
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect())
+    }
+
+    pub(crate) fn lexical_document_rows(&self) -> Result<Vec<([u8; 16], String)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT COALESCE(symbol, '') || ' ' || content || ' ' || context FROM chunks",
+            "SELECT id, COALESCE(symbol, '') || ' ' || content || ' ' || context FROM chunks",
         )?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let rows = stmt.query_map([], |row| {
+            let id_blob: Vec<u8> = row.get(0)?;
+            let text: String = row.get(1)?;
+            Ok((id_blob.as_slice().try_into().unwrap_or([0u8; 16]), text))
+        })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 

@@ -225,8 +225,10 @@ compile a slim binary. `coderag languages` lists what your binary has.
   hermetic. For real semantic retrieval, use the OpenAI provider.
 - **IDF is computed at search time** over indexed chunks, so it always
   reflects the current corpus and stays independent of search filters or the
-  ANN candidate pool. The exact-scan path reuses already loaded rows; filtered
-  and ANN searches may make an additional text-only pass over chunk contents.
+  ANN candidate pool. The corpus scan is parallel and each chunk is tokenized
+  once per search: exact scans reuse loaded rows, while filtered/ANN searches
+  combine corpus document-frequency collection and candidate overlap in one
+  text-only pass. Cold-search cost remains proportional to corpus text.
 - Chunking is heuristic around the edges (anonymous functions, giant match
   arms), but it never loses bytes and never splits mid-line.
 - Outline summaries are **structural**, not model-written: they are excellent
@@ -240,6 +242,7 @@ compile a slim binary. `coderag languages` lists what your binary has.
 cargo test --workspace        # unit + integration (offline, temp dirs)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
+cargo run --release -p coderag --example bench_search  # pinned search-latency signal
 cargo run -p coderag-cli -- search "chunker"   # dogfood
 ```
 

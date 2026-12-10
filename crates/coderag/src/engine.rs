@@ -557,7 +557,7 @@ impl Engine {
             && opts.use_ann.unwrap_or(true)
             && !sql_filters
             && self.store.ann_available();
-        let mut records = if ann_active && total > 0 {
+        let records = if ann_active && total > 0 {
             // Pool must be generous: the hybrid rerank can promote chunks
             // that pure cosine ranks low, so a tight pool trades recall.
             let pool = (top_k.saturating_mul(50)).max(500).min(total);
@@ -584,17 +584,17 @@ impl Engine {
 
         let query_tokens: HashSet<String> = tokens::unique_tokens(query);
         let weight = self.config.search.lexical_weight;
-        let document_frequency = corpus_query_document_frequency(
+        let (document_frequency, mut documents) = prepare_search_documents(
             &self.store,
-            &records,
+            records,
             !ann_active && !sql_filters,
             &query_tokens,
         )?;
 
         if let Some(matcher) = path_matcher {
-            records.retain(|record| matcher.is_match(&record.chunk.path));
+            documents.retain(|document| matcher.is_match(&document.record.chunk.path));
         }
-        if records.is_empty() {
+        if documents.is_empty() {
             return Ok(Vec::new());
         }
 
@@ -604,18 +604,17 @@ impl Engine {
             .max(1);
         let min_score = opts.min_score.unwrap_or(self.config.search.min_score);
 
-        let mut scored: Vec<(f32, f32, f32, SearchRecord)> = records
+        let mut scored: Vec<(f32, f32, f32, SearchRecord)> = documents
             .into_par_iter()
-            .map(|record| {
+            .map(|document| {
+                let SearchDocument {
+                    record,
+                    query_overlap,
+                } = document;
                 let cosine = cosine_similarity(&query_vec, &record.embedding);
-                let doc_tokens = lexical_tokens(
-                    record.chunk.symbol.as_deref(),
-                    &record.chunk.content,
-                    &record.chunk.context,
-                );
                 let lexical = idf_weighted_lexical_score(
                     &query_tokens,
-                    &doc_tokens,
+                    &query_overlap,
                     &document_frequency,
                     total,
                 );
@@ -711,36 +710,91 @@ impl Engine {
     }
 }
 
-fn corpus_query_document_frequency(
+type QueryOverlap<'a> = HashSet<&'a str>;
+type PreparedCorpusDocument<'a> = (HashMap<String, usize>, Option<([u8; 16], QueryOverlap<'a>)>);
+
+struct SearchDocument<'a> {
+    record: SearchRecord,
+    query_overlap: QueryOverlap<'a>,
+}
+
+fn prepare_search_documents<'a>(
     store: &SqliteStore,
-    records: &[SearchRecord],
+    records: Vec<SearchRecord>,
     records_cover_corpus: bool,
-    query_tokens: &HashSet<String>,
-) -> Result<HashMap<String, usize>> {
+    query_tokens: &'a HashSet<String>,
+) -> Result<(HashMap<String, usize>, Vec<SearchDocument<'a>>)> {
     let mut document_frequency = HashMap::new();
-    if query_tokens.is_empty() {
-        return Ok(document_frequency);
-    }
+    let mut overlaps = Vec::with_capacity(records.len());
 
     // IDF is a corpus statistic, not a candidate statistic: SQL/ANN subsets
     // need a separate text-only scan, while the exact scan already holds the
-    // whole corpus and can reuse it.
-    if records_cover_corpus {
-        for record in records {
-            let doc_tokens = lexical_tokens(
-                record.chunk.symbol.as_deref(),
-                &record.chunk.content,
-                &record.chunk.context,
-            );
-            observe_query_document_frequency(&mut document_frequency, &doc_tokens, query_tokens);
+    // whole corpus and can reuse it. Either way, retain each candidate's
+    // small query-overlap set so scoring does not tokenize the chunk again.
+    if query_tokens.is_empty() {
+        overlaps.resize_with(records.len(), HashSet::new);
+    } else if records_cover_corpus {
+        let prepared: Vec<(HashMap<String, usize>, HashSet<&str>)> = records
+            .par_iter()
+            .map(|record| {
+                let doc_tokens = lexical_tokens(
+                    record.chunk.symbol.as_deref(),
+                    &record.chunk.content,
+                    &record.chunk.context,
+                );
+                let mut local_frequency = HashMap::new();
+                let overlap = observe_query_overlap_and_document_frequency(
+                    &mut local_frequency,
+                    &doc_tokens,
+                    query_tokens,
+                );
+                (local_frequency, overlap)
+            })
+            .collect();
+        for (local_frequency, overlap) in prepared {
+            merge_document_frequency(&mut document_frequency, local_frequency);
+            overlaps.push(overlap);
         }
     } else {
-        for text in store.lexical_document_texts()? {
-            let doc_tokens = tokens::unique_tokens(&text);
-            observe_query_document_frequency(&mut document_frequency, &doc_tokens, query_tokens);
+        let candidate_ids: HashSet<[u8; 16]> =
+            records.iter().map(|record| record.chunk.id).collect();
+        let prepared: Vec<PreparedCorpusDocument<'_>> = store
+            .lexical_document_rows()?
+            .par_iter()
+            .map(|(id, text)| {
+                let doc_tokens = tokens::unique_tokens(text);
+                let mut local_frequency = HashMap::new();
+                let overlap = observe_query_overlap_and_document_frequency(
+                    &mut local_frequency,
+                    &doc_tokens,
+                    query_tokens,
+                );
+                let candidate_overlap = candidate_ids.contains(id).then_some((*id, overlap));
+                (local_frequency, candidate_overlap)
+            })
+            .collect();
+        let mut overlap_by_id = HashMap::new();
+        for (local_frequency, candidate_overlap) in prepared {
+            merge_document_frequency(&mut document_frequency, local_frequency);
+            if let Some((id, overlap)) = candidate_overlap {
+                overlap_by_id.insert(id, overlap);
+            }
         }
+        overlaps = records
+            .iter()
+            .map(|record| overlap_by_id.remove(&record.chunk.id).unwrap_or_default())
+            .collect();
     }
-    Ok(document_frequency)
+
+    let documents = records
+        .into_iter()
+        .zip(overlaps)
+        .map(|(record, query_overlap)| SearchDocument {
+            record,
+            query_overlap,
+        })
+        .collect();
+    Ok((document_frequency, documents))
 }
 
 fn lexical_tokens(symbol: Option<&str>, content: &str, context: &str) -> HashSet<String> {
@@ -752,11 +806,33 @@ fn lexical_tokens(symbol: Option<&str>, content: &str, context: &str) -> HashSet
     out
 }
 
-fn observe_query_document_frequency(
+fn merge_document_frequency(
+    document_frequency: &mut HashMap<String, usize>,
+    local_frequency: HashMap<String, usize>,
+) {
+    for (token, count) in local_frequency {
+        *document_frequency.entry(token).or_insert(0) += count;
+    }
+}
+
+#[cfg(test)]
+fn query_overlap<'a>(
+    doc_tokens: &HashSet<String>,
+    query_tokens: &'a HashSet<String>,
+) -> HashSet<&'a str> {
+    query_tokens
+        .iter()
+        .filter(|token| doc_tokens.contains(*token))
+        .map(String::as_str)
+        .collect()
+}
+
+fn observe_query_overlap_and_document_frequency<'a>(
     document_frequency: &mut HashMap<String, usize>,
     doc_tokens: &HashSet<String>,
-    query_tokens: &HashSet<String>,
-) {
+    query_tokens: &'a HashSet<String>,
+) -> HashSet<&'a str> {
+    let mut overlap = HashSet::new();
     for token in query_tokens {
         if !doc_tokens.contains(token) {
             continue;
@@ -766,7 +842,9 @@ fn observe_query_document_frequency(
         } else {
             document_frequency.insert(token.clone(), 1);
         }
+        overlap.insert(token.as_str());
     }
+    overlap
 }
 
 /// BM25-style inverse document frequency. It stays positive for terms present
@@ -780,7 +858,7 @@ fn inverse_document_frequency(df: usize, total_documents: usize) -> f32 {
 
 fn idf_weighted_lexical_score(
     query_tokens: &HashSet<String>,
-    doc_tokens: &HashSet<String>,
+    query_overlap: &HashSet<&str>,
     document_frequency: &HashMap<String, usize>,
     total_documents: usize,
 ) -> f32 {
@@ -795,7 +873,7 @@ fn idf_weighted_lexical_score(
         let df = document_frequency.get(token).copied().unwrap_or(0);
         let idf = inverse_document_frequency(df, total_documents);
         denominator += idf;
-        if doc_tokens.contains(token) {
+        if query_overlap.contains(token.as_str()) {
             numerator += idf;
         }
     }
@@ -840,10 +918,12 @@ mod tests {
             ("quuxification".to_string(), 1),
         ]);
 
+        let common_overlap = query_overlap(&common_doc, &query_tokens);
+        let rare_overlap = query_overlap(&rare_doc, &query_tokens);
         let common_score =
-            idf_weighted_lexical_score(&query_tokens, &common_doc, &document_frequency, 7);
+            idf_weighted_lexical_score(&query_tokens, &common_overlap, &document_frequency, 7);
         let rare_score =
-            idf_weighted_lexical_score(&query_tokens, &rare_doc, &document_frequency, 7);
+            idf_weighted_lexical_score(&query_tokens, &rare_overlap, &document_frequency, 7);
 
         assert!(
             rare_score > common_score + 0.5,
@@ -857,12 +937,14 @@ mod tests {
         let empty = HashSet::new();
         let doc = tokens::unique_tokens("pub fn parse() {}");
         let frequencies = HashMap::new();
+        let doc_overlap = query_overlap(&doc, &doc);
+        let empty_overlap = HashSet::<&str>::new();
         assert_eq!(
-            idf_weighted_lexical_score(&empty, &doc, &frequencies, 10),
+            idf_weighted_lexical_score(&empty, &doc_overlap, &frequencies, 10),
             0.0
         );
         assert_eq!(
-            idf_weighted_lexical_score(&doc, &empty, &frequencies, 0),
+            idf_weighted_lexical_score(&doc, &empty_overlap, &frequencies, 0),
             0.0
         );
     }

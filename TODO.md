@@ -6,15 +6,7 @@ the bottom.
 
 ## Next
 
-1. **Benchmark and optimize search-time IDF** — add a repeatable search
-   latency benchmark on a pinned corpus, then use the measurement to choose
-   the cheapest correct optimization (parallel df scan, per-record query
-   overlap reuse, or a corpus lexicon cache). Ranking must remain bit-for-bit
-   deterministic between brute force and ANN.
-   *Success criterion:* benchmark committed with before/after numbers, golden
-   retrieval and ANN parity tests green, no speculative dependency or schema
-   change.
-2. **More grammars** — ruby, c#, php, kotlin, zig, swift, lua (each behind
+1. **More grammars** — ruby, c#, php, kotlin, zig, swift, lua (each behind
    `lang-*`; update `langs.rs` + chunker tests + `coderag languages`).
    *Success criterion:* per-language chunker test asserting symbols found; docs_sync green.
 
@@ -42,6 +34,19 @@ the bottom.
 
 ## Done
 
+- 2026-12-10 — Search-time IDF benchmark + optimization: added the
+  dependency-free pinned-corpus harness `examples/bench_search.rs` (180 files,
+  1080 chunks, median search latency plus record-load/text-scan/df diagnostics).
+  Baseline wall-clock averages were 12.398ms exact-rare, 16.344ms exact-common,
+  and 14.190ms filtered-rare. Measurement showed SQLite record loading was only
+  ~0.7ms while a serial query-df tokenization pass cost ~6.6ms, so the cheapest
+  correct optimization was parallel document-frequency collection plus reuse of
+  each chunk's small query-overlap set during scoring — no dependency, schema
+  migration, or persistent lexicon cache. Filtered/ANN paths now use the
+  id-bearing lexical row scan so corpus df and candidate overlap come from the
+  same single tokenization pass. Final medians: 4.698ms exact-rare, 5.209ms
+  exact-common, 5.054ms filtered-rare. Golden retrieval and ANN parity remain
+  green; ranking semantics and deterministic float accumulation are unchanged.
 - 2026-12-10 — IDF-weighted lexical scoring: lexical coverage is now
   normalized BM25-style inverse-document-frequency weighting over indexed
   chunks, so rare identifiers outweigh ubiquitous syntax/shared terms while
@@ -141,3 +146,4 @@ the bottom.
 | 2026-12-10 (b) | 4 (39 default + 42 ann tests green; llvm-cov 76% total/~86% library lines, but CLI + OpenAI provider 0%) | 4 (goldens + ANN parity unchanged; rollup retrieval value still unmeasured) | 4 (clippy-clean; schema versioning now isolated in migrations.rs, chunker/sqlite remain hotspots) | 5 (docs_sync green; README/TODO/MEMORY/AGENTS updated) | 5 (migration is automatic inside existing open/index path; no CLI surface needed) | 4 (no new deps; migration cost is one small transaction on open) | 26 | Correctness coverage gaps are now measured → Next#1 CLI + OpenAI coverage harness |
 | 2026-12-10 (c) | 5 (48 unit/integration tests green in the llvm-cov run; 89.01% total lines, 75.55% CLI, 95.06% OpenAI provider; two CLI bugs fixed by coverage) | 4 (goldens unchanged; rollup retrieval value still unmeasured; short-chunk cosine bias still open) | 4 (clippy-clean; main.rs/chunker/sqlite remain hotspots) | 5 (docs_sync green; CLI tests are outside its current scan root — limitation recorded in MEMORY) | 5 (coverage exercises every non-watch CLI command in human/json modes) | 4 (no runtime deps added; tests reuse tempfile/serde_json already in tree) | 27 | Correctness gap closed; weakest-user-impact dimension is Retrieval → IDF-weighted lexical scoring promoted to Next#1 |
 | 2026-12-10 (d) | 5 (51 unit/integration tests green in the llvm-cov run plus doc tests; 89.32% total lines, 87.77% engine) | 5 (goldens green; rare-term IDF regression strict top-1; filtered df invariant; ANN/brute-force bit-exact) | 4 (clippy-clean; scoring helpers isolated, but engine remains a hotspot) | 5 (README/TODO/MEMORY updated; docs_sync green) | 5 (no CLI/config surface needed; existing weight now uses IDF semantics) | 3 (no new deps, but search-time df adds corpus tokenization work and latency is unmeasured) | 27 | Retrieval improved; Footprint is now weakest → benchmark and optimize search-time IDF |
+| 2026-12-10 (e) | 5 (default+ANN gates green; llvm-cov 89.31% total lines, 88.96% engine) | 5 (ranking semantics unchanged; parity still bit-exact) | 4 (clippy-clean; preparation helper is parallel but engine remains a hotspot) | 5 (README/TODO/MEMORY/AGENTS updated; docs_sync green) | 5 (benchmark is a documented example; no CLI/config surface needed) | 4 (no deps/schema; median search latency ~5ms vs ~12–16ms baseline on pinned corpus; cold corpus-text cost remains) | 28 | Footprint improved; next scheduled product gap is language coverage → more grammars |
