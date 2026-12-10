@@ -6,16 +6,14 @@ the bottom.
 
 ## Next
 
-1. **Measure and shrink grammar footprint** — quantify what the 16 default-on
-   grammars cost versus a slim build, then make the opt-out path explicit.
-   First add CLI feature forwarding so
-   `cargo build --release -p coderag-cli --no-default-features --features lang-rust`
-   is valid; then compare release compile time and binary size for the default
-   CLI against that rust-only build, keep `--no-default-features` and
-   single-language checks in the local gate, and document the slim-build
-   command in README. *Success criterion:* dated measurements recorded here,
-   slim-build instructions in README, and no-default/rust-only builds verified
-   without warnings.
+1. **Per-grammar footprint audit and default-language policy** — the slim-build
+   measurement showed all-language binaries are much larger than rust-only.
+   Break that cost down per grammar (binary-size contribution and, where
+   practical, compile time), then decide/document which grammars belong in the
+   default CLI versus opt-in language packs. *Success criterion:* per-grammar
+   measurements recorded, an explicit default-language policy written in
+   README/TODO, and any policy change covered by feature-forwarding plus
+   golden-corpus tests.
 
 ## Brainstorm (not scheduled)
 
@@ -41,6 +39,19 @@ the bottom.
 
 ## Done
 
+- 2026-12-10 — Grammar footprint measurement + slim builds: the CLI now
+  forwards every `lang-*` feature to the library, with the workspace
+  dependency inheriting `default-features = false`; default CLI behavior
+  remains all-language while slim builds can opt into exactly one grammar.
+  A static manifest test guards forwarding and default completeness, and
+  clippy passes for CLI no-default, CLI rust-only, library no-default, and
+  library single-language builds. Release measurement on this machine (thin
+  LTO, stripped symbols, fresh temporary target): rust-only cold build
+  302.60s and 9.57MiB; enabling all grammars in the same target cost another
+  132.94s (+44% of the rust-only baseline) and produced a 35.67MiB binary.
+  That is +26.10MiB, or 3.73× the rust-only size. README now documents the
+  rust-only install command; `cargo tree` verifies the rust-only build
+  contains only the Rust grammar.
 - 2026-12-10 — More grammars: added feature-gated Ruby, C#, PHP, Kotlin,
   Zig, Swift, and Lua support to the tree-sitter registry, default feature
   set, `coderag languages` output, and per-language chunker tests. Kotlin uses
@@ -173,3 +184,4 @@ the bottom.
 | 2026-12-10 (d) | 5 (51 unit/integration tests green in the llvm-cov run plus doc tests; 89.32% total lines, 87.77% engine) | 5 (goldens green; rare-term IDF regression strict top-1; filtered df invariant; ANN/brute-force bit-exact) | 4 (clippy-clean; scoring helpers isolated, but engine remains a hotspot) | 5 (README/TODO/MEMORY updated; docs_sync green) | 5 (no CLI/config surface needed; existing weight now uses IDF semantics) | 3 (no new deps, but search-time df adds corpus tokenization work and latency is unmeasured) | 27 | Retrieval improved; Footprint is now weakest → benchmark and optimize search-time IDF |
 | 2026-12-10 (e) | 5 (default+ANN gates green; llvm-cov 89.67% total lines, 89.49% engine) | 5 (ranking semantics unchanged; parity still bit-exact) | 4 (clippy-clean; preparation helper is parallel but engine remains a hotspot) | 5 (README/TODO/MEMORY/AGENTS updated; docs_sync green) | 5 (benchmark is a documented example; no CLI/config surface needed) | 4 (no deps/schema; median search latency ~5ms vs ~12–16ms baseline on pinned corpus; cold corpus-text cost remains) | 28 | Footprint improved; next scheduled product gap is language coverage → more grammars |
 | 2026-12-10 (f) | 5 (44 lib tests + workspace/ANN gates green; llvm-cov 90.93% total lines, 98.70% langs, 95.69% chunking) | 5 (27 goldens across all 16 languages, 26 strict; ANN/brute-force parity bit-exact; C++ symbol bug fixed) | 4 (clippy-clean including no-default-features; registry remains simple data but langs.rs is large) | 5 (README/TODO/MEMORY updated; docs_sync green) | 5 (all grammars feature-gated and visible through `coderag languages`; CLI test asserts the new ids) | 3 (seven new grammar crates default-on; compile time/binary cost not yet measured) | 27 | Footprint regressed with language breadth → measure and shrink grammar footprint |
+| 2026-12-10 (g) | 5 (workspace/default + feature-matrix clippy green; coverage unchanged at 90.93% total lines) | 5 (golden corpus/ANN parity unchanged; no ranking changes) | 4 (feature forwarding is repetitive but guarded by a manifest test; registry/chunker remain hotspots) | 5 (README slim-build docs, TODO measurements, MEMORY updated) | 5 (CLI now forwards every language feature; rust-only and all-language outputs verified) | 4 (default cost now measured: 35.67MiB vs 9.57MiB rust-only, +44% marginal build time; slim opt-out works and is documented) | 28 | Footprint improved but still tied-weakest → per-grammar audit/default policy |

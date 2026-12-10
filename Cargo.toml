@@ -10,7 +10,7 @@ repository = "https://github.com/yingkitw/coderag"
 rust-version = "1.85"
 
 [workspace.dependencies]
-coderag = { path = "crates/coderag", version = "0.1.0" }
+coderag = { path = "crates/coderag", version = "0.1.0", default-features = false }
 anyhow = "1"
 async-trait = "0.1"
 blake3 = "1"

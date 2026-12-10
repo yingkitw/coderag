@@ -16,6 +16,40 @@ path = "src/main.rs"
 doc = false
 
 [features]
+# Mirror the library grammar gates so slim CLI builds can opt into only the
+# languages they need. Defaults preserve the full batteries-included binary.
+default = [
+    "lang-rust",
+    "lang-python",
+    "lang-javascript",
+    "lang-typescript",
+    "lang-go",
+    "lang-java",
+    "lang-c",
+    "lang-cpp",
+    "lang-ruby",
+    "lang-c-sharp",
+    "lang-php",
+    "lang-kotlin",
+    "lang-zig",
+    "lang-swift",
+    "lang-lua",
+]
+lang-rust = ["coderag/lang-rust"]
+lang-python = ["coderag/lang-python"]
+lang-javascript = ["coderag/lang-javascript"]
+lang-typescript = ["coderag/lang-typescript"]
+lang-go = ["coderag/lang-go"]
+lang-java = ["coderag/lang-java"]
+lang-c = ["coderag/lang-c"]
+lang-cpp = ["coderag/lang-cpp"]
+lang-ruby = ["coderag/lang-ruby"]
+lang-c-sharp = ["coderag/lang-c-sharp"]
+lang-php = ["coderag/lang-php"]
+lang-kotlin = ["coderag/lang-kotlin"]
+lang-zig = ["coderag/lang-zig"]
+lang-swift = ["coderag/lang-swift"]
+lang-lua = ["coderag/lang-lua"]
 # Build with the sqlite-vec candidate mirror: `--features ann`
 ann = ["coderag/ann"]
 
@@ -31,3 +65,4 @@ tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+toml = { workspace = true }

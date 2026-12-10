@@ -158,6 +158,46 @@ fn cli_round_trip_covers_data_commands() {
 }
 
 #[test]
+fn language_features_forward_to_library() {
+    let cli_manifest: toml::Value = toml::from_str(include_str!("../Cargo.toml")).unwrap();
+    let features = cli_manifest["features"].as_table().unwrap();
+    let library_manifest: toml::Value =
+        toml::from_str(include_str!("../../coderag/Cargo.toml")).unwrap();
+    let mut languages: Vec<&str> = library_manifest["features"]
+        .as_table()
+        .unwrap()
+        .keys()
+        .filter_map(|feature| feature.strip_prefix("lang-"))
+        .collect();
+    languages.sort_unstable();
+    assert!(!languages.is_empty());
+
+    for language in languages {
+        let feature = format!("lang-{language}");
+        let forwarded = format!("coderag/lang-{language}");
+        assert!(
+            features[feature.as_str()]
+                .as_array()
+                .is_some_and(|deps| deps.iter().any(|dep| dep.as_str() == Some(&forwarded))),
+            "missing feature forwarding for {feature}"
+        );
+        assert!(
+            features["default"]
+                .as_array()
+                .is_some_and(|deps| deps.iter().any(|dep| dep.as_str() == Some(&feature))),
+            "default CLI build missing {feature}"
+        );
+    }
+
+    let workspace: toml::Value = toml::from_str(include_str!("../../../Cargo.toml")).unwrap();
+    assert_eq!(
+        workspace["workspace"]["dependencies"]["coderag"]["default-features"].as_bool(),
+        Some(false),
+        "CLI must inherit the library with default grammars disabled"
+    );
+}
+
+#[test]
 fn init_requires_force_and_openai_needs_a_key() {
     let dir = project_with_rust_file();
     let output = coderag(dir.path(), &["init"]);
