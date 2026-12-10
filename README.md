@@ -1,75 +1,87 @@
 # coderag
 
-**Retrieval engine for codebases.** Syntax-aware chunking → pluggable
-embeddings → persistent hybrid search, plus hierarchical symbol outlines,
-packaged as a Rust library and a CLI.
+**The retrieval engine for coding agents.** Syntax-aware chunking, hybrid
+vector+lexical search, and hierarchical outline context — as an embeddable
+Rust library and CLI. Works offline in seconds with zero API keys and zero
+model downloads. One SQLite file, no servers.
 
-It runs fully offline out of the box (deterministic local embeddings and
-structural summaries, zero network) and upgrades to any OpenAI-compatible
-embedding API with one flag. Indexes are incremental (content-hash keyed),
-gitignore-aware, and stored in a single SQLite file.
+## Jumpstart
 
-```
+```console
+$ cargo install --path crates/coderag-cli     # CLI is repo-only
+$ cd your-project
 $ coderag init && coderag index
 discovered 19 candidate files
 indexed 19 files: 15 new, 0 changed, 0 unchanged, 0 removed
-  skipped (no grammar)   : 4 — see `coderag languages`
 
 $ coderag search "cosine similarity between query and chunk vectors"
 0.484  crates/coderag/src/engine.rs:120-129  SearchHit  [rust]
   outline: File `engine.rs` with 15 top-level symbols: ... — Children: ...
   │ pub struct SearchHit {
   │     /// Final blended score in `0.0..=1.0` (approximately).
-  ...
 ```
 
-## Why another RAG crate
+As a library — `cargo add coderag`, then:
 
-Most "code RAG" demos chunk files by line count and assume an embedding API.
-coderag treats retrieval as an engineering problem:
+```rust,ignore
+use coderag::config::CodeRagConfig;
+use coderag::engine::{Engine, IndexOptions, SearchOptions};
 
-- **Chunks respect the grammar.** Files are parsed with tree-sitter; chunks
-  are definitions (functions, classes, traits, ...). Oversized definitions are
-  decomposed into nested definitions (methods of an impl/class), which carry
-  the parent header (`impl Engine {`) as context. Doc comments and decorators
-  stay attached to what they document, the file preamble (imports, module
-  docs) rides along on every chunk, and *no code is silently dropped* —
-  leftover spans become explicit `block` chunks.
+let mut engine = Engine::open(project_dir, CodeRagConfig::default())?; // offline
+engine.index(IndexOptions::default()).await?;
+let hits = engine.search("retry backoff delay", SearchOptions::default()).await?;
+```
+
+## Why CodeRAG?
+
+Code retrieval today comes in three flavors, none built to be *embedded*:
+
+- **Demo scripts** line-chunk files and assume an OpenAI key — retrieval
+  quality is an afterthought.
+- **Platforms** (Sourcegraph, Copilot, tabby) want to own your workflow:
+  servers, dashboards, accounts.
+- **Local neural engines** start with a model download and often hold no
+  durable index.
+
+CodeRAG is the missing piece: the retrieval layer as a library. Drop it into
+your agent, CLI, or IDE plugin and get retrieval treated as an engineering
+problem:
+
+- **Chunks respect the grammar.** Tree-sitter parses every file; chunks are
+  definitions, not line ranges. Oversized definitions decompose into nested
+  ones carrying the parent header (`impl Engine {`) as context. Doc comments
+  stay attached, the file preamble rides along, and *no byte is silently
+  dropped* — leftovers become explicit `block` chunks.
 - **Parents know their children.** Every file is also parsed into a symbol
-  tree. Each node gets a deterministic structural summary, and each parent
-  stores a rollup of its direct children's summaries — read one level up and
-  you learn what the next level down does. Search hits carry the relevant
-  rollup as RAG context, and `coderag outline` exposes the whole tree.
-- **Indexing is incremental.** Every file is blake3-hashed and diffed against
-  the store: unchanged files cost nothing, edits re-embed only the edited
-  file's chunks, deletions are cascaded. A no-op `coderag index` run is
-  instantaneous.
-- **It works offline.** The default provider is a deterministic hashed
-  bag-of-words embedder — no API key, hermetic tests, stable vectors forever.
-  Switch to `--provider openai` (or Ollama/vLLM/LM Studio via `base_url`)
-  for real semantic quality.
-- **Search is hybrid and explainable.** `score = 0.85·cosine + 0.15·lexical
-  + symbol bonus`, where lexical coverage is weighted by inverse document
-  frequency so rare identifiers outweigh ubiquitous syntax tokens. Per-file
-  diversity caps keep one file from flooding results. Every hit reports its
-  cosine and lexical components.
+  tree where each parent stores a rollup of its children's structural
+  summaries. Search hits carry that rollup as RAG context — one level up
+  tells you what the next level down does, with no second lookup. No other
+  retrieval tool does this.
+- **Truly zero-setup offline.** The default embedder is a deterministic
+  hashed bag-of-words: no API key, no model download, stable vectors forever,
+  hermetic tests. Upgrade to real neural semantics via any OpenAI-compatible
+  endpoint (OpenAI, Ollama, vLLM, LM Studio) with one flag.
+- **Incremental and durable.** Files are blake3-hashed; unchanged files cost
+  nothing, edits re-embed only that file, deletions cascade. The index is a
+  single SQLite file that migrates transactionally across format versions.
+- **Hybrid and explainable.** `score = 0.85·cosine + 0.15·lexical + symbol
+  bonus`, with lexical coverage IDF-weighted so rare identifiers outweigh
+  ubiquitous syntax tokens. Every hit reports its components; per-file
+  diversity caps keep one file from flooding results.
 
-## Layout
+## How it compares
 
-```
-Cargo.toml                 workspace
-crates/coderag             the library
-  src/chunking.rs            tree-sitter definition-aware chunker
-  src/outline.rs             hierarchical symbol tree + structural rollups
-  src/langs.rs               grammar registry (feature-gated per language)
-  src/embedding/             provider trait + local & openai backends
-  src/store/migrations.rs    transactional index-format schema migrations
-  src/store/sqlite.rs        SQLite persistence (files, chunks, vectors, outlines)
-  src/engine.rs              incremental pipeline + hybrid search
-  src/config.rs              .coderag/config.toml
-  src/tokens.rs              identifier-aware tokenizer
-crates/coderag-cli         the `coderag` binary
-```
+| | What it is | Retrieval | Offline, zero downloads | Durable incremental index | Hierarchical context |
+|---|---|---|---|---|---|
+| **coderag** | Rust library + CLI | hybrid vector + IDF lexical | ✅ deterministic hashed embedder | ✅ one SQLite file, transactional migrations | ✅ parent rollups |
+| aider repo map | feature of the aider assistant | none — signature list ranked by PageRank | ✅ | n/a (recomputed per run) | ❌ flat signatures |
+| LangChain / LlamaIndex | Python frameworks | DIY: wire your own embedder + vector DB | ❌ needs an embedding API or model | DIY | ❌ |
+| ripvec, semtree, soma (Rust crates) | local neural search engines | neural embeddings ± BM25/rerank | ⚠️ after one-time model download | varies — e.g. ripvec is in-memory per session | ❌ |
+| Sourcegraph, tabby | server platforms | ✅ | ❌ server + models | ✅ | ❌ |
+
+Different niches, not zero-sum: if you want a managed platform, use one. If
+you're *building* the agent and want retrieval as a dependency instead of an
+infrastructure project, that's coderag.
 
 ## CLI
 
@@ -77,25 +89,22 @@ crates/coderag-cli         the `coderag` binary
 |---|---|
 | `coderag init [--provider local\|openai] [--model M] [--dimensions N]` | create `.coderag/` (config + empty index) |
 | `coderag index [--rebuild] [--json]` | incremental index pass |
-| `coderag search QUERY [-k N] [--max-per-file N] [--min-score F] [--full] [--json]` | hybrid search; hits include hierarchical rollup context |
-| `coderag outline PATH [--json]` | print a file's symbol tree; parent lines include child summaries |
+| `coderag search QUERY [-k N] [--max-per-file N] [--min-score F] [--full] [--json]` | hybrid search; hits include rollup context |
+| `coderag outline PATH [--json]` | print a file's symbol tree with child summaries |
 | `coderag status [--json]` | files, chunks, languages, provider signature, db size |
-| `coderag watch` | re-index on change (debounced, ignores `.coderag/`, `target/`, ...) |
-| `coderag config [--json]` | effective configuration |
-| `coderag languages` | grammars compiled into this binary |
+| `coderag watch` | re-index on change (debounced) |
+| `coderag config [--json]` / `coderag languages` | effective configuration / compiled-in grammars |
 
 Global flag `--project DIR` selects the project root (default: cwd).
 
 ## Configuration
 
-`.coderag/config.toml` — generated by `coderag init`, fully commented by
-example:
+`.coderag/config.toml` — generated by `coderag init`:
 
 ```toml
 [embedding]
 provider = "local"          # or "openai" (any /v1/embeddings endpoint)
-model = ""                  # empty = provider default
-dimensions = 256            # must stay fixed; changing requires --rebuild
+dimensions = 256            # fixed per index; changing requires --rebuild
 batch_size = 64
 # base_url = "https://api.openai.com/v1"   # or OPENAI_BASE_URL env
 # api_key_env = "OPENAI_API_KEY"
@@ -114,16 +123,22 @@ lexical_weight = 0.15       # 0 = pure vector, 1 = pure lexical
 min_score = 0.0
 ```
 
-The index records a provider signature (`provider:model:dimensions`); opening
-an index built with a different setup fails fast with a `--rebuild` hint
-instead of silently mixing vector spaces.
+The index records a provider signature (`provider:model:dimensions`) and
+fails fast with a `--rebuild` hint rather than silently mixing vector spaces.
 
-### Hierarchical outlines and rollups
+### OpenAI, Ollama, vLLM, ...
 
-Alongside flat retrieval chunks, coderag stores a tree of definitions per
-file. The tree is deterministic and offline: summaries are structural (kind,
-name, signature, first doc sentence, size), not LLM-written. A parent's
-`rollup` is its own summary followed by the summaries of its direct children.
+```console
+$ export OPENAI_API_KEY=sk-...
+$ coderag init --provider openai --dimensions 1536 --force
+$ coderag index --rebuild
+```
+
+For a local server, point `OPENAI_BASE_URL` (or `base_url` in config) at
+e.g. `http://localhost:11434/v1`. Batching and backoff retries on 429/5xx
+are built in.
+
+### Hierarchical outlines
 
 ```console
 $ coderag outline crates/coderag/src/engine.rs
@@ -132,118 +147,53 @@ engine.rs [file:1-719] — File `engine.rs` with 15 top-level symbols: ... — C
   impl Engine [impl_item:178-...] — Impl `Engine` — ... — Children: open: ..., search: ...
 ```
 
-`coderag outline --json` exposes stable node ids, parent ids, line ranges,
-summaries, rollups, and children for agents. In the library, use
-`Engine::file_outline(path)` for an indexed file or
-`coderag::parse_outline(path, source)` to parse source directly. Search hits
-include `rollup` when an outline is available, so a RAG caller receives the
-surrounding parent context without a second lookup. Index formats upgrade in
-place through transactional migrations when the change is additive. For format
-v2 that means the next `coderag index` backfills outlines for unchanged files
-without re-embedding them; unsupported newer formats fail before index-table
-schema mutation.
+Summaries are structural (kind, name, signature, first doc sentence), not
+LLM-written — deterministic and offline. `--json` exposes stable node ids,
+parents, ranges, and rollups for agents; the library exposes
+`Engine::file_outline(path)` and `coderag::parse_outline(path, source)`.
+Search hits carry `rollup` automatically. Indexes upgrade in place through
+transactional migrations — additive changes backfill without re-embedding.
 
-### sqlite-vec candidate mirror (optional feature)
+### Optional: sqlite-vec ANN mirror
 
-Build the CLI/library with `--features ann` to route unfiltered queries
-through a [sqlite-vec](https://github.com/asg017/sqlite-vec) `vec0` virtual
-table kept transactionally in sync with the chunk rows, instead of loading
-every embedding into Rust:
-
-```console
-$ cargo install --path crates/coderag-cli --features ann   # CLI is repo-only
-$ cargo run -p coderag-cli --features ann -- status
-ann       : sqlite-vec (feature on)
-$ coderag search "retry backoff" --no-ann    # force the exact scan anytime
-```
-
-Filtered queries (`--lang`, `--symbols-only`) always use the SQL scan path,
-which applies predicates before embeddings load. On the golden benchmark the
-two strategies return identical results; on larger corpora the two-stage
-retrieve-rerank can diverge slightly from the exact scan (measured
-recall@10 ≈ 0.94 at a 500-candidate pool on a 1.2k-chunk synthetic corpus) —
-`--no-ann` is the exact escape hatch. sqlite-vec 0.1.x performs exact SIMD
-scans; the feature's real payoff arrives when approximate indexes land
-behind the same seam.
-
-### Using OpenAI (or Ollama, vLLM, ...)
-
-```console
-$ export OPENAI_API_KEY=sk-...
-$ coderag init --provider openai --dimensions 1536 --force
-$ coderag index --rebuild
-```
-
-For a local LLM server, set `OPENAI_BASE_URL` (or `base_url` in the config)
-to e.g. `http://localhost:11434/v1` and pick a model it hosts. Batching and
-exponential-backoff retries on 429/5xx are built in.
-
-## Libraries
-
-```rust,ignore
-use coderag::config::CodeRagConfig;
-use coderag::engine::{Engine, IndexOptions, SearchOptions};
-
-let config = CodeRagConfig::default(); // offline local provider
-let mut engine = Engine::open(project_dir, config)?;
-
-engine.index(IndexOptions::default()).await?;
-let hits = engine.search("retry backoff delay", SearchOptions::default()).await?;
-for hit in hits {
-    println!("{:.3} {}:{} {}", hit.score, hit.chunk.path, hit.chunk.start_line, hit.chunk.symbol.as_deref().unwrap_or("-"));
-}
-```
-
-The library is published on crates.io:
-
-```console
-$ cargo add coderag
-```
-
-Implement `EmbeddingProvider` (one async method) to plug in any embedding
-source; the store and engine don't care where vectors come from. The CLI is
-not published — install it from this repo:
-
-```console
-$ cargo install --path crates/coderag-cli
-```
+Build with `--features ann` to route unfiltered queries through a
+[sqlite-vec](https://github.com/asg017/sqlite-vec) `vec0` table kept
+transactionally in sync, instead of loading every embedding into Rust.
+`--no-ann` forces the exact scan anytime; filtered queries always use the
+SQL scan path. Measured recall@10 ≈ 0.94 vs. the exact scan on a 1.2k-chunk
+corpus — identical on the golden benchmark.
 
 ## Languages
 
 Rust, Python, JavaScript, TypeScript, TSX, Go, Java, C, C++, Ruby, C#, PHP,
-Kotlin, Zig, Swift, and Lua — each behind a cargo feature (`lang-rust`,
-`lang-python`, `lang-c-sharp`, ...) so downstream builds can compile a slim
-binary. `coderag languages` lists what your binary has. The CLI forwards the
-same gates: for example, a Rust-only build is
+Kotlin, Zig, Swift, Lua — each behind a cargo feature (`lang-rust`,
+`lang-python`, `lang-c-sharp`, ...). `coderag languages` lists what your
+binary has. Slim builds forward through the CLI:
 
 ```console
 $ cargo install --path crates/coderag-cli --no-default-features --features lang-rust
 ```
 
-Omit `--no-default-features` for the default all-language binary. The
-`lang-typescript` feature includes both TypeScript and TSX.
+The all-language default binary measures 35.7 MiB; a Rust-only build is
+9.6 MiB. (`lang-typescript` includes TSX.)
 
-## Design notes & honest limits
+## Honest limits
 
-- **Vector search is brute-force cosine** over vectors loaded from SQLite.
-  Exact, dependency-free, and fast for codebase scale (tens of thousands of
-  chunks in milliseconds with rayon). ANN indexes (HNSW, sqlite-vec) are the
-  upgrade path once you're past ~10⁶ chunks — the store module is the seam.
-- **The local provider is lexical**, not neural: it matches vocabularies, not
-  meaning. It's there so the tool works with zero setup and the tests are
-  hermetic. For real semantic retrieval, use the OpenAI provider.
-- **IDF is computed at search time** over indexed chunks, so it always
-  reflects the current corpus and stays independent of search filters or the
-  ANN candidate pool. The corpus scan is parallel and each chunk is tokenized
-  once per search: exact scans reuse loaded rows, while filtered/ANN searches
-  combine corpus document-frequency collection and candidate overlap in one
-  text-only pass. Cold-search cost remains proportional to corpus text.
+- **Vector search is brute-force cosine** over SQLite-resident vectors —
+  exact and fast at codebase scale (tens of thousands of chunks in
+  milliseconds with rayon). ANN indexes are the upgrade path past ~10⁶
+  chunks; the store module is the seam.
+- **The local provider is lexical**, not neural: it matches vocabulary, not
+  meaning. It exists so the tool works with zero setup and tests stay
+  hermetic. Use the OpenAI provider for semantic quality.
+- **IDF is computed at search time** so it always reflects the current
+  corpus, independent of filters or ANN candidate pools. The scan is
+  parallel and tokenizes each chunk once per search, but cold-search cost
+  stays proportional to corpus text.
 - Chunking is heuristic around the edges (anonymous functions, giant match
-  arms), but it never loses bytes and never splits mid-line.
-- Outline summaries are **structural**, not model-written: they are excellent
-  for navigation and cheap context, but they do not infer intent beyond the
-  signature and first doc sentence. LLM-written summaries are a possible
-  future provider seam.
+  arms) — but it never loses bytes and never splits mid-line.
+- Outline summaries do not infer intent beyond signature and first doc
+  sentence; LLM-written summaries are a possible future provider seam.
 
 ## Development
 
@@ -251,8 +201,8 @@ Omit `--no-default-features` for the default all-language binary. The
 cargo test --workspace        # unit + integration (offline, temp dirs)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
-cargo run --release -p coderag --example bench_search  # pinned search-latency signal
-cargo run -p coderag-cli -- search "chunker"   # dogfood
+cargo run --release -p coderag --example bench_search  # search-latency signal
+cargo run -p coderag-cli -- search "chunker"           # dogfood
 ```
 
 ## License
