@@ -6,25 +6,22 @@ the bottom.
 
 ## Next
 
-1. **Coverage harness for CLI + OpenAI provider** — llvm-cov now measures
-   76% total lines but `coderag-cli` and `embedding/openai.rs` are both 0%.
-   Add hermetic integration coverage: CLI binary tests over temp projects and
-   a local HTTP mock for embeddings (batching, response ordering, retryable
-   vs hard failures).
-   *Success criterion:* total line coverage ≥85%, OpenAI provider ≥80%, CLI >50%; full gate stays green.
+1. **IDF-weighted lexical scoring** — weight query tokens by inverse
+   document frequency computed over indexed chunks at search time (df is
+   free; the provider can't do this because embeddings are context-free).
+   Motivated by the short-chunk cosine bias found by the golden benchmark
+   (MEMORY.md §5); should also damp ubiquitous tokens (`pub`, `fn`, `file`).
+   *Success criterion:* golden benchmark keeps or improves strict top-1
+   results, with at least one regression test showing a rare domain token
+   outranking ubiquitous syntax tokens; full gate stays green.
 2. **More grammars** — ruby, c#, php, kotlin, zig, swift, lua (each behind
    `lang-*`; update `langs.rs` + chunker tests + `coderag languages`).
    *Success criterion:* per-language chunker test asserting symbols found; docs_sync green.
 
 ## Brainstorm (not scheduled)
 
-- **IDF-weighted lexical scoring** — weight query tokens by inverse
-  document frequency computed over indexed chunks at search time (df is
-  free; the provider can't do this because embeddings are context-free).
-  Motivated by the short-chunk cosine bias found by the golden benchmark
-  (MEMORY.md §5); would also damp ubiquitous tokens (`pub`, `fn`, `file`).
 - **Length-normalized cosine correction** — alternative/complement to IDF
-  for the same bias.
+  for the same short-chunk cosine bias.
 
 - **fastembed provider** — local ONNX embeddings (bge-small/all-MiniLM) as a
   third `EmbeddingProvider`; would make "offline" mean *neural* offline.
@@ -48,6 +45,18 @@ the bottom.
 
 ## Done
 
+- 2026-12-10 — CLI + OpenAI coverage harness: hermetic binary integration
+  tests now drive init/index/search/outline/status/config/languages over
+  temp projects, including human and `--json` output, invalid invocations,
+  filters, and absolute-path normalization. OpenAI provider unit tests use a
+  local loopback HTTP server to verify request shape, batching, response
+  reordering, retryable-vs-hard statuses, result-count validation, and
+  dimensionality validation without network or API keys. Coverage targets
+  exceeded: 89.01% total lines, 75.55% CLI lines, 95.06% OpenAI provider
+  lines. The new tests exposed and fixed two real CLI bugs: `--full` search
+  output still stopped after eight preview lines, and absolute paths under
+  symlinked project roots (notably macOS `/var` → `/private/var`) failed to
+  normalize for `coderag outline`.
 - 2026-12-10 — Transactional index-format migrations: schema ownership moved
   out of the engine into `store/migrations.rs`, with the v1 baseline plus an
   ordered migration chain (`1→2` outline nodes) applied to new and existing
@@ -122,3 +131,4 @@ the bottom.
 | 2026-11-15 (f) | 4 (unchanged; 27 default + 30 ann tests green) | 4 (unchanged) | 4 (unchanged) | 5 (license/install docs accurate; library published and consumer-verified) | 5 (unchanged) | 4 (crates.io carries the library only; CLI build-from-repo) | 26 | Coverage still unmeasured → next action remains a coverage run, then the weakest measured dimension |
 | 2026-12-10 | 4 (32 default + 35 ann tests green incl. v1→v2 backfill; coverage unmeasured) | 4 (goldens + ANN parity unchanged; rollup context added but not yet measured as a retrieval feature) | 4 (clippy-clean; sqlite.rs is now the main hotspot alongside chunker) | 5 (docs_sync green; README/TODO/MEMORY updated) | 5 (library parse/outline APIs, hit rollups, CLI outline human+json) | 4 (no new deps; indexing now does a second tree-sitter parse per changed file) | 26 | Coverage still unmeasured → next action remains a coverage run; then assess outline retrieval value with golden queries |
 | 2026-12-10 (b) | 4 (39 default + 42 ann tests green; llvm-cov 76% total/~86% library lines, but CLI + OpenAI provider 0%) | 4 (goldens + ANN parity unchanged; rollup retrieval value still unmeasured) | 4 (clippy-clean; schema versioning now isolated in migrations.rs, chunker/sqlite remain hotspots) | 5 (docs_sync green; README/TODO/MEMORY/AGENTS updated) | 5 (migration is automatic inside existing open/index path; no CLI surface needed) | 4 (no new deps; migration cost is one small transaction on open) | 26 | Correctness coverage gaps are now measured → Next#1 CLI + OpenAI coverage harness |
+| 2026-12-10 (c) | 5 (48 unit/integration tests green in the llvm-cov run; 89.01% total lines, 75.55% CLI, 95.06% OpenAI provider; two CLI bugs fixed by coverage) | 4 (goldens unchanged; rollup retrieval value still unmeasured; short-chunk cosine bias still open) | 4 (clippy-clean; main.rs/chunker/sqlite remain hotspots) | 5 (docs_sync green; CLI tests are outside its current scan root — limitation recorded in MEMORY) | 5 (coverage exercises every non-watch CLI command in human/json modes) | 4 (no runtime deps added; tests reuse tempfile/serde_json already in tree) | 27 | Correctness gap closed; weakest-user-impact dimension is Retrieval → IDF-weighted lexical scoring promoted to Next#1 |

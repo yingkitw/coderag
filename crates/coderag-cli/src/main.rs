@@ -358,10 +358,7 @@ async fn search(
             .lines()
             .take(if full { usize::MAX } else { 8 })
             .collect();
-        for (i, line) in preview.iter().enumerate() {
-            if full && i >= 8 {
-                break;
-            }
+        for line in &preview {
             println!("  │ {line}");
         }
         let total_lines = chunk.content.lines().count();
@@ -389,6 +386,13 @@ fn outline(project: &Path, path: &str, json: bool) -> Result<()> {
 
 fn normalize_project_path(project: &Path, path: &str) -> String {
     let input = Path::new(path);
+    let canonical;
+    let input = if input.is_absolute() {
+        canonical = std::fs::canonicalize(input).unwrap_or_else(|_| input.to_path_buf());
+        canonical.as_path()
+    } else {
+        input
+    };
     let rel = if input.is_absolute() {
         input.strip_prefix(project).unwrap_or(input)
     } else {

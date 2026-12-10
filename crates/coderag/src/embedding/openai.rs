@@ -170,3 +170,196 @@ impl EmbeddingProvider for OpenAiEmbeddings {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    fn spawn_mock(handler: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    continue;
+                };
+                let handler = Arc::clone(&handler);
+                thread::spawn(move || {
+                    let (head, body) = read_request(&mut stream);
+                    let (status, response) = handler(&head, &body);
+                    let reason = match status {
+                        200 => "OK",
+                        400 => "Bad Request",
+                        429 => "Too Many Requests",
+                        500 => "Internal Server Error",
+                        _ => "Status",
+                    };
+                    write!(
+                        stream,
+                        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}",
+                        response.len()
+                    )
+                    .unwrap();
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn read_request(stream: &mut std::net::TcpStream) -> (String, String) {
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let head_text = String::from_utf8_lossy(&head).to_lowercase();
+        let content_length = head_text
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut body = vec![0u8; content_length];
+        stream.read_exact(&mut body).unwrap();
+        (head_text, String::from_utf8(body).unwrap())
+    }
+
+    fn embedding_response(count: usize) -> String {
+        let data: Vec<_> = (0..count)
+            .rev()
+            .map(|index| json!({"index": index, "embedding": [index as f32, 0.0]}))
+            .collect();
+        json!({"data": data}).to_string()
+    }
+
+    #[tokio::test]
+    async fn batches_reorders_and_sends_request_shape() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&calls);
+        let url = spawn_mock(move |head, body| {
+            seen.lock()
+                .unwrap()
+                .push((head.to_string(), body.to_string()));
+            let value: Value = serde_json::from_str(body).unwrap();
+            let input = value["input"].as_array().unwrap();
+            let data: Vec<_> = input
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(index, text)| {
+                    let number = match text.as_str().unwrap() {
+                        "zero" => 0.0,
+                        "one" => 1.0,
+                        "two" => 2.0,
+                        _ => 99.0,
+                    };
+                    json!({"index": index, "embedding": [number, 0.0]})
+                })
+                .collect();
+            (200, json!({"data": data}).to_string())
+        });
+        let provider = OpenAiEmbeddings::new(format!("{url}/"), "secret", "test-model", Some(2))
+            .with_batch_size(2);
+
+        let vectors = provider
+            .embed(vec!["zero".into(), "one".into(), "two".into()])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            vectors,
+            vec![vec![0.0, 0.0], vec![1.0, 0.0], vec![2.0, 0.0]]
+        );
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].0.starts_with("post /embeddings"));
+        assert!(calls[0].0.contains("authorization: bearer secret"));
+        let first: Value = serde_json::from_str(&calls[0].1).unwrap();
+        assert_eq!(first["model"], "test-model");
+        assert_eq!(first["dimensions"], 2);
+        assert_eq!(first["input"], json!(["zero", "one"]));
+        let second: Value = serde_json::from_str(&calls[1].1).unwrap();
+        assert_eq!(second["input"], json!(["two"]));
+    }
+
+    #[tokio::test]
+    async fn retryable_status_is_retried() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&attempts);
+        let url = spawn_mock(move |_, _| {
+            if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                (500, json!({"error": "try again"}).to_string())
+            } else {
+                (200, embedding_response(1))
+            }
+        });
+        let provider = OpenAiEmbeddings::new(url, "secret", "test-model", Some(2));
+
+        let vectors = provider.embed(vec!["text".into()]).await.unwrap();
+
+        assert_eq!(vectors, vec![vec![0.0, 0.0]]);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn hard_status_is_not_retried() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&attempts);
+        let url = spawn_mock(move |_, _| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            (400, json!({"error": "bad request"}).to_string())
+        });
+        let provider = OpenAiEmbeddings::new(url, "secret", "test-model", Some(2));
+
+        let err = provider.embed(vec!["text".into()]).await.unwrap_err();
+
+        assert!(err.to_string().contains("400"), "{err}");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn wrong_result_count_is_rejected() {
+        let url = spawn_mock(|_, _| (200, json!({"data": []}).to_string()));
+        let provider = OpenAiEmbeddings::new(url, "secret", "test-model", Some(2));
+
+        let err = provider.embed(vec!["text".into()]).await.unwrap_err();
+
+        assert!(err.to_string().contains("0 vectors for 1 inputs"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn wrong_dimensionality_is_rejected() {
+        let url = spawn_mock(|_, _| {
+            (
+                200,
+                json!({"data": [{"index": 0, "embedding": [1.0, 2.0, 3.0]}]}).to_string(),
+            )
+        });
+        let provider = OpenAiEmbeddings::new(url, "secret", "test-model", Some(2));
+
+        let err = provider.embed(vec!["text".into()]).await.unwrap_err();
+
+        assert!(
+            err.to_string().contains("unexpected dimensionality"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn provider_metadata_and_batch_clamping() {
+        let provider =
+            OpenAiEmbeddings::new("http://localhost/", "key", "model", None).with_batch_size(0);
+        assert_eq!(provider.id(), "openai");
+        assert_eq!(provider.model(), "model");
+        assert_eq!(provider.dimensions(), 1536);
+        assert_eq!(provider.base_url, "http://localhost");
+        assert_eq!(provider.batch_size, 1);
+    }
+}
