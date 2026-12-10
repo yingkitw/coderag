@@ -733,6 +733,185 @@ class Renderer:
         );
     }
 
+    #[allow(dead_code)]
+    fn small_chunker(max_chunk_chars: usize) -> Chunker {
+        Chunker::new(ChunkOptions {
+            max_chunk_chars,
+            ..Default::default()
+        })
+    }
+
+    #[allow(dead_code)]
+    fn symbols(chunks: &[crate::Chunk]) -> Vec<Option<&str>> {
+        chunks.iter().map(|c| c.symbol.as_deref()).collect()
+    }
+
+    #[cfg(feature = "lang-cpp")]
+    #[test]
+    fn chunks_cpp_function_names() {
+        let src = r#"namespace vector_index {
+
+std::size_t compact_embedding_slots(std::size_t live, std::size_t tombstoned) {
+    return live > tombstoned ? live - tombstoned : 0;
+}
+
+}
+"#;
+        let chunks = Chunker::new(ChunkOptions::default())
+            .chunk("vector_index.cpp", src)
+            .unwrap();
+        let symbols = symbols(&chunks);
+        assert!(
+            symbols.contains(&Some("compact_embedding_slots")),
+            "{symbols:?}"
+        );
+    }
+
+    #[cfg(feature = "lang-ruby")]
+    #[test]
+    fn chunks_ruby_definitions() {
+        let src = r#"module Billing
+  class Invoice
+    def total_cents
+      4200
+    end
+
+    def self.zero
+      new
+    end
+  end
+end
+"#;
+        let chunks = small_chunker(70).chunk("invoice.rb", src).unwrap();
+        let symbols = symbols(&chunks);
+        assert!(symbols.contains(&Some("total_cents")), "{symbols:?}");
+        assert!(symbols.contains(&Some("zero")), "{symbols:?}");
+    }
+
+    #[cfg(feature = "lang-c-sharp")]
+    #[test]
+    fn chunks_csharp_definitions() {
+        let src = r#"namespace Billing {
+  public class Invoice {
+    public int TotalCents { get; set; }
+
+    public int Total() {
+      return TotalCents;
+    }
+  }
+}
+"#;
+        let chunks = small_chunker(100).chunk("Invoice.cs", src).unwrap();
+        let symbols = symbols(&chunks);
+        assert!(symbols.contains(&Some("TotalCents")), "{symbols:?}");
+        assert!(symbols.contains(&Some("Total")), "{symbols:?}");
+    }
+
+    #[cfg(feature = "lang-php")]
+    #[test]
+    fn chunks_php_definitions() {
+        let src = r#"<?php
+class Invoice {
+    public function totalCents(): int {
+        return 4200;
+    }
+}
+
+function invoice_total(): int {
+    return 4200;
+}
+"#;
+        let chunks = small_chunker(70).chunk("invoice.php", src).unwrap();
+        let symbols = symbols(&chunks);
+        assert!(symbols.contains(&Some("totalCents")), "{symbols:?}");
+        assert!(symbols.contains(&Some("invoice_total")), "{symbols:?}");
+    }
+
+    #[cfg(feature = "lang-kotlin")]
+    #[test]
+    fn chunks_kotlin_definitions() {
+        let src = r#"class Invoice {
+    fun totalCents(): Int {
+        return 4200
+    }
+}
+
+fun invoiceTotal(): Int {
+    return 4200
+}
+"#;
+        let chunks = small_chunker(70).chunk("Invoice.kt", src).unwrap();
+        let symbols = symbols(&chunks);
+        assert!(symbols.contains(&Some("totalCents")), "{symbols:?}");
+        assert!(symbols.contains(&Some("invoiceTotal")), "{symbols:?}");
+    }
+
+    #[cfg(feature = "lang-zig")]
+    #[test]
+    fn chunks_zig_definitions() {
+        let src = r#"pub const Invoice = struct {
+    cents: u64,
+
+    pub fn totalCents(self: Invoice) u64 {
+        return self.cents;
+    }
+};
+
+pub fn invoiceTotal() u64 {
+    return 4200;
+}
+"#;
+        let chunks = small_chunker(100).chunk("invoice.zig", src).unwrap();
+        let symbols = symbols(&chunks);
+        assert!(symbols.contains(&Some("Invoice")), "{symbols:?}");
+        assert!(symbols.contains(&Some("totalCents")), "{symbols:?}");
+        assert!(symbols.contains(&Some("invoiceTotal")), "{symbols:?}");
+    }
+
+    #[cfg(feature = "lang-swift")]
+    #[test]
+    fn chunks_swift_definitions() {
+        let src = r#"struct Invoice {
+    let cents: Int
+
+    func totalCents() -> Int {
+        return cents
+    }
+}
+
+func invoiceTotal() -> Int {
+    return 4200
+}
+"#;
+        let chunks = small_chunker(70).chunk("Invoice.swift", src).unwrap();
+        let symbols = symbols(&chunks);
+        assert!(symbols.contains(&Some("totalCents")), "{symbols:?}");
+        assert!(symbols.contains(&Some("invoiceTotal")), "{symbols:?}");
+    }
+
+    #[cfg(feature = "lang-lua")]
+    #[test]
+    fn chunks_lua_definitions() {
+        let src = r#"local M = {}
+
+function M.total_cents(invoice)
+  return invoice.cents
+end
+
+local function invoice_total()
+  return 4200
+end
+
+return M
+"#;
+        let chunks = Chunker::new(ChunkOptions::default())
+            .chunk("invoice.lua", src)
+            .unwrap();
+        let symbols = symbols(&chunks);
+        assert!(symbols.contains(&Some("M.total_cents")), "{symbols:?}");
+        assert!(symbols.contains(&Some("invoice_total")), "{symbols:?}");
+    }
+
     #[test]
     fn file_without_definitions_becomes_file_chunk() {
         let src = "console.log(\"hello\");\nconst answer = compute();\n";

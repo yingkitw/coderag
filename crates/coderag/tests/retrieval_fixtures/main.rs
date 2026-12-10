@@ -80,6 +80,78 @@ fn goldens() -> Vec<Golden> {
             expect_symbol: Some("polygon_area"),
             strict: true,
         },
+        G {
+            query: "reconcile invoice total cents ledger adjustments",
+            expect_path: "billing/reconcile.rb",
+            expect_symbol: Some("reconcile_invoice_total_cents"),
+            strict: true,
+        },
+        G {
+            query: "cache warmer prewarm catalog entries cold reads",
+            expect_path: "cache/CacheWarmer.cs",
+            expect_symbol: Some("CacheWarmer"),
+            strict: true,
+        },
+        G {
+            query: "render product feed merchandising stock labels",
+            expect_path: "catalog/ProductFeed.php",
+            expect_symbol: Some("render_product_feed"),
+            strict: true,
+        },
+        G {
+            query: "sample telemetry batch duplicate heartbeat latency",
+            expect_path: "telemetry/TelemetrySampler.kt",
+            expect_symbol: Some("sampleTelemetryBatch"),
+            strict: true,
+        },
+        G {
+            query: "advance ring buffer cursor slots capacity",
+            expect_path: "memory/ring_buffer.zig",
+            expect_symbol: Some("advanceRingBufferCursor"),
+            strict: true,
+        },
+        G {
+            query: "bookmark store archives note reading positions",
+            expect_path: "notes/BookmarkStore.swift",
+            expect_symbol: Some("BookmarkStore"),
+            strict: true,
+        },
+        G {
+            query: "enqueue retry job exponential delay webhook failures",
+            expect_path: "jobs/retry_queue.lua",
+            expect_symbol: Some("enqueue_retry_job"),
+            strict: true,
+        },
+        G {
+            query: "route planner resolve navigation path history state",
+            expect_path: "web/router.js",
+            expect_symbol: Some("RoutePlanner"),
+            strict: true,
+        },
+        G {
+            query: "render chart panel series peak title",
+            expect_path: "web/ChartPanel.tsx",
+            expect_symbol: Some("renderChartPanel"),
+            strict: true,
+        },
+        G {
+            query: "invoice parser settlement rows malformed ledger",
+            expect_path: "java/InvoiceParser.java",
+            expect_symbol: Some("InvoiceParser"),
+            strict: true,
+        },
+        G {
+            query: "count scanner whitespace delimited tokens input",
+            expect_path: "c/token_counter.c",
+            expect_symbol: Some("count_scanner_tokens"),
+            strict: true,
+        },
+        G {
+            query: "compact vector embedding slots tombstoned entries",
+            expect_path: "cpp/vector_index.cpp",
+            expect_symbol: Some("compact_embedding_slots"),
+            strict: true,
+        },
         // --- loose: shared vocabulary, top-3 containment -------------------
         G {
             query: "retry policy attempts exhausted give up",
@@ -253,7 +325,7 @@ async fn filters_restrict_results() {
         .search(
             "client session token",
             SearchOptions {
-                path_glob: Some("web/*".into()),
+                path_glob: Some("web/api-client.ts".into()),
                 ..base.clone()
             },
         )
@@ -360,7 +432,24 @@ async fn corpus_is_indexed_across_all_languages() {
         .iter()
         .map(|(name, _)| name.as_str())
         .collect();
-    for expected in ["rust", "python", "typescript", "go"] {
+    for expected in [
+        "rust",
+        "python",
+        "typescript",
+        "go",
+        "ruby",
+        "csharp",
+        "php",
+        "kotlin",
+        "zig",
+        "swift",
+        "lua",
+        "javascript",
+        "tsx",
+        "java",
+        "c",
+        "cpp",
+    ] {
         assert!(
             languages.contains(expected),
             "missing language {expected}: {languages:?}"

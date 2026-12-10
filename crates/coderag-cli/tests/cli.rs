@@ -144,7 +144,12 @@ fn cli_round_trip_covers_data_commands() {
     assert!(stdout_success(&output).contains("[embedding]"));
 
     let output = coderag(dir.path(), &["languages"]);
-    assert!(stdout_success(&output).contains("rust"));
+    let stdout = stdout_success(&output);
+    for language in [
+        "rust", "ruby", "csharp", "php", "kotlin", "zig", "swift", "lua",
+    ] {
+        assert!(stdout.contains(language), "missing {language}: {stdout}");
+    }
 
     let output = coderag(dir.path(), &["index"]);
     let stdout = stdout_success(&output);

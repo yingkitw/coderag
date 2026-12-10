@@ -6,9 +6,16 @@ the bottom.
 
 ## Next
 
-1. **More grammars** — ruby, c#, php, kotlin, zig, swift, lua (each behind
-   `lang-*`; update `langs.rs` + chunker tests + `coderag languages`).
-   *Success criterion:* per-language chunker test asserting symbols found; docs_sync green.
+1. **Measure and shrink grammar footprint** — quantify what the 16 default-on
+   grammars cost versus a slim build, then make the opt-out path explicit.
+   First add CLI feature forwarding so
+   `cargo build --release -p coderag-cli --no-default-features --features lang-rust`
+   is valid; then compare release compile time and binary size for the default
+   CLI against that rust-only build, keep `--no-default-features` and
+   single-language checks in the local gate, and document the slim-build
+   command in README. *Success criterion:* dated measurements recorded here,
+   slim-build instructions in README, and no-default/rust-only builds verified
+   without warnings.
 
 ## Brainstorm (not scheduled)
 
@@ -34,6 +41,20 @@ the bottom.
 
 ## Done
 
+- 2026-12-10 — More grammars: added feature-gated Ruby, C#, PHP, Kotlin,
+  Zig, Swift, and Lua support to the tree-sitter registry, default feature
+  set, `coderag languages` output, and per-language chunker tests. Kotlin uses
+  `tree-sitter-kotlin-ng` because the original crate links an incompatible
+  older tree-sitter runtime. The golden retrieval corpus now covers all 16
+  compiled-in languages with 27 golden queries (26 strict top-1 path); ANN and
+  brute-force remain bit-exact on that corpus. Expanding the corpus exposed
+  and fixed a real shared symbol-resolver bug: nested C/C++ declarator fields
+  are now searched before the whole-node fallback, so
+  `compact_embedding_slots` is no longer misnamed `size_t`. Feature-gating is
+  verified with `--no-default-features` clippy; coverage is 90.93% total
+  lines, 98.70% for `langs.rs`, and 95.69% for `chunking.rs`. Cost: seven
+  additional grammar crates are compiled into the default binary, making
+  footprint the next weakest dimension.
 - 2026-12-10 — Search-time IDF benchmark + optimization: added the
   dependency-free pinned-corpus harness `examples/bench_search.rs` (180 files,
   1080 chunks, median search latency plus record-load/text-scan/df diagnostics).
@@ -151,3 +172,4 @@ the bottom.
 | 2026-12-10 (c) | 5 (48 unit/integration tests green in the llvm-cov run; 89.01% total lines, 75.55% CLI, 95.06% OpenAI provider; two CLI bugs fixed by coverage) | 4 (goldens unchanged; rollup retrieval value still unmeasured; short-chunk cosine bias still open) | 4 (clippy-clean; main.rs/chunker/sqlite remain hotspots) | 5 (docs_sync green; CLI tests are outside its current scan root — limitation recorded in MEMORY) | 5 (coverage exercises every non-watch CLI command in human/json modes) | 4 (no runtime deps added; tests reuse tempfile/serde_json already in tree) | 27 | Correctness gap closed; weakest-user-impact dimension is Retrieval → IDF-weighted lexical scoring promoted to Next#1 |
 | 2026-12-10 (d) | 5 (51 unit/integration tests green in the llvm-cov run plus doc tests; 89.32% total lines, 87.77% engine) | 5 (goldens green; rare-term IDF regression strict top-1; filtered df invariant; ANN/brute-force bit-exact) | 4 (clippy-clean; scoring helpers isolated, but engine remains a hotspot) | 5 (README/TODO/MEMORY updated; docs_sync green) | 5 (no CLI/config surface needed; existing weight now uses IDF semantics) | 3 (no new deps, but search-time df adds corpus tokenization work and latency is unmeasured) | 27 | Retrieval improved; Footprint is now weakest → benchmark and optimize search-time IDF |
 | 2026-12-10 (e) | 5 (default+ANN gates green; llvm-cov 89.67% total lines, 89.49% engine) | 5 (ranking semantics unchanged; parity still bit-exact) | 4 (clippy-clean; preparation helper is parallel but engine remains a hotspot) | 5 (README/TODO/MEMORY/AGENTS updated; docs_sync green) | 5 (benchmark is a documented example; no CLI/config surface needed) | 4 (no deps/schema; median search latency ~5ms vs ~12–16ms baseline on pinned corpus; cold corpus-text cost remains) | 28 | Footprint improved; next scheduled product gap is language coverage → more grammars |
+| 2026-12-10 (f) | 5 (44 lib tests + workspace/ANN gates green; llvm-cov 90.93% total lines, 98.70% langs, 95.69% chunking) | 5 (27 goldens across all 16 languages, 26 strict; ANN/brute-force parity bit-exact; C++ symbol bug fixed) | 4 (clippy-clean including no-default-features; registry remains simple data but langs.rs is large) | 5 (README/TODO/MEMORY updated; docs_sync green) | 5 (all grammars feature-gated and visible through `coderag languages`; CLI test asserts the new ids) | 3 (seven new grammar crates default-on; compile time/binary cost not yet measured) | 27 | Footprint regressed with language breadth → measure and shrink grammar footprint |

@@ -32,6 +32,13 @@ tree-sitter-javascript = { workspace = true, optional = true }
 tree-sitter-python = { workspace = true, optional = true }
 tree-sitter-rust = { workspace = true, optional = true }
 tree-sitter-typescript = { workspace = true, optional = true }
+tree-sitter-ruby = { workspace = true, optional = true }
+tree-sitter-c-sharp = { workspace = true, optional = true }
+tree-sitter-php = { workspace = true, optional = true }
+tree-sitter-kotlin-ng = { workspace = true, optional = true }
+tree-sitter-zig = { workspace = true, optional = true }
+tree-sitter-swift = { workspace = true, optional = true }
+tree-sitter-lua = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
@@ -47,6 +54,13 @@ default = [
     "lang-java",
     "lang-c",
     "lang-cpp",
+    "lang-ruby",
+    "lang-c-sharp",
+    "lang-php",
+    "lang-kotlin",
+    "lang-zig",
+    "lang-swift",
+    "lang-lua",
 ]
 lang-rust = ["dep:tree-sitter-rust"]
 lang-python = ["dep:tree-sitter-python"]
@@ -56,6 +70,13 @@ lang-go = ["dep:tree-sitter-go"]
 lang-java = ["dep:tree-sitter-java"]
 lang-c = ["dep:tree-sitter-c"]
 lang-cpp = ["dep:tree-sitter-cpp"]
+lang-ruby = ["dep:tree-sitter-ruby"]
+lang-c-sharp = ["dep:tree-sitter-c-sharp"]
+lang-php = ["dep:tree-sitter-php"]
+lang-kotlin = ["dep:tree-sitter-kotlin-ng"]
+lang-zig = ["dep:tree-sitter-zig"]
+lang-swift = ["dep:tree-sitter-swift"]
+lang-lua = ["dep:tree-sitter-lua"]
 # sqlite-vec-backed candidate retrieval (vec0 virtual table) instead of
 # loading every embedding into Rust. Off by default: brute-force is exact
 # and dependency-free; this buys SIMD C scans and a seam for future ANN.

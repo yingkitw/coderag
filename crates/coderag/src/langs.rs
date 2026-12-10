@@ -45,17 +45,24 @@ impl LangDef {
 pub(crate) fn symbol_name(node: Node<'_>, lang: &LangDef, src: &str) -> Option<String> {
     for field in lang.name_fields {
         if let Some(name_node) = node.child_by_field_name(field) {
-            if is_name_like(name_node.kind()) {
-                let text = &src[name_node.byte_range()];
-                if text.len() <= 128 {
-                    return Some(text.to_string());
-                }
+            if let Some(name) = find_name_like(name_node, src) {
+                return Some(name);
             }
         }
     }
-    // Depth-limited BFS for identifier-ish nodes (handles Go type specs,
-    // C declarators, TS interfaces, ...).
-    let mut frontier = vec![node];
+    find_name_like(node, src)
+}
+
+// Depth-limited BFS for identifier-ish nodes (handles Go type specs,
+// C declarators, TS interfaces, ...).
+fn find_name_like(root: Node<'_>, src: &str) -> Option<String> {
+    if is_name_like(root.kind()) {
+        let text = &src[root.byte_range()];
+        if text.len() <= 128 {
+            return Some(text.to_string());
+        }
+    }
+    let mut frontier = vec![root];
     for _ in 0..3 {
         let mut next = Vec::new();
         for current in &frontier {
@@ -86,6 +93,12 @@ fn is_name_like(kind: &str) -> bool {
             | "field_identifier"
             | "property_identifier"
             | "nested_identifier"
+            | "simple_identifier"
+            | "constant"
+            | "scope_resolution"
+            | "qualified_name"
+            | "dot_index_expression"
+            | "method_index_expression"
             | "name"
     )
 }
@@ -109,7 +122,9 @@ pub fn by_extension(path: &std::path::Path) -> Option<&'static LangDef> {
         .find(|l| l.extensions.contains(&ext.as_str()))
 }
 
+#[allow(clippy::vec_init_then_push)]
 fn build_registry() -> Vec<LangDef> {
+    #[allow(unused_mut)]
     let mut langs = Vec::new();
     #[cfg(feature = "lang-rust")]
     langs.push(rust());
@@ -130,6 +145,20 @@ fn build_registry() -> Vec<LangDef> {
     langs.push(c());
     #[cfg(feature = "lang-cpp")]
     langs.push(cpp());
+    #[cfg(feature = "lang-ruby")]
+    langs.push(ruby());
+    #[cfg(feature = "lang-c-sharp")]
+    langs.push(c_sharp());
+    #[cfg(feature = "lang-php")]
+    langs.push(php());
+    #[cfg(feature = "lang-kotlin")]
+    langs.push(kotlin());
+    #[cfg(feature = "lang-zig")]
+    langs.push(zig());
+    #[cfg(feature = "lang-swift")]
+    langs.push(swift());
+    #[cfg(feature = "lang-lua")]
+    langs.push(lua());
     langs
 }
 
@@ -306,5 +335,155 @@ fn cpp() -> LangDef {
             "field_declaration_list",
         ],
         name_fields: &["name", "declarator"],
+    }
+}
+
+#[cfg(feature = "lang-ruby")]
+fn ruby() -> LangDef {
+    LangDef {
+        name: "ruby",
+        language: tree_sitter_ruby::LANGUAGE.into(),
+        extensions: &["rb"],
+        definitions: &["method", "singleton_method", "class", "module"],
+        containers: &["body_statement"],
+        name_fields: &["name"],
+    }
+}
+
+#[cfg(feature = "lang-c-sharp")]
+fn c_sharp() -> LangDef {
+    LangDef {
+        name: "csharp",
+        language: tree_sitter_c_sharp::LANGUAGE.into(),
+        extensions: &["cs"],
+        definitions: &[
+            "class_declaration",
+            "struct_declaration",
+            "interface_declaration",
+            "enum_declaration",
+            "record_declaration",
+            "method_declaration",
+            "constructor_declaration",
+            "destructor_declaration",
+            "property_declaration",
+            "local_function_statement",
+        ],
+        containers: &[
+            "namespace_declaration",
+            "declaration_list",
+            "global_statement",
+            "block",
+        ],
+        name_fields: &["name"],
+    }
+}
+
+#[cfg(feature = "lang-php")]
+fn php() -> LangDef {
+    LangDef {
+        name: "php",
+        language: tree_sitter_php::LANGUAGE_PHP.into(),
+        extensions: &["php", "phtml"],
+        definitions: &[
+            "function_definition",
+            "method_declaration",
+            "class_declaration",
+            "interface_declaration",
+            "trait_declaration",
+            "enum_declaration",
+        ],
+        containers: &[
+            "namespace_definition",
+            "declaration_list",
+            "enum_declaration_list",
+            "compound_statement",
+        ],
+        name_fields: &["name"],
+    }
+}
+
+#[cfg(feature = "lang-kotlin")]
+fn kotlin() -> LangDef {
+    LangDef {
+        name: "kotlin",
+        language: tree_sitter_kotlin_ng::LANGUAGE.into(),
+        extensions: &["kt", "kts"],
+        definitions: &[
+            "function_declaration",
+            "class_declaration",
+            "object_declaration",
+            "companion_object",
+            "property_declaration",
+            "type_alias",
+        ],
+        containers: &[
+            "class_body",
+            "enum_class_body",
+            "class_member_declaration",
+            "block",
+        ],
+        name_fields: &["name", "type"],
+    }
+}
+
+#[cfg(feature = "lang-zig")]
+fn zig() -> LangDef {
+    LangDef {
+        name: "zig",
+        language: tree_sitter_zig::LANGUAGE.into(),
+        extensions: &["zig"],
+        definitions: &[
+            "function_declaration",
+            "test_declaration",
+            "variable_declaration",
+        ],
+        containers: &[
+            "expression",
+            "struct_declaration",
+            "enum_declaration",
+            "union_declaration",
+            "block",
+        ],
+        name_fields: &["name", "type"],
+    }
+}
+
+#[cfg(feature = "lang-swift")]
+fn swift() -> LangDef {
+    LangDef {
+        name: "swift",
+        language: tree_sitter_swift::LANGUAGE.into(),
+        extensions: &["swift"],
+        definitions: &[
+            "class_declaration",
+            "protocol_declaration",
+            "function_declaration",
+            "protocol_function_declaration",
+            "init_declaration",
+            "deinit_declaration",
+            "subscript_declaration",
+            "typealias_declaration",
+        ],
+        containers: &["class_body", "enum_class_body", "protocol_body"],
+        name_fields: &["name"],
+    }
+}
+
+#[cfg(feature = "lang-lua")]
+fn lua() -> LangDef {
+    LangDef {
+        name: "lua",
+        language: tree_sitter_lua::LANGUAGE.into(),
+        extensions: &["lua"],
+        definitions: &["function_declaration", "function_definition"],
+        containers: &[
+            "block",
+            "variable_declaration",
+            "assignment_statement",
+            "expression_list",
+            "table_constructor",
+            "field",
+        ],
+        name_fields: &["name"],
     }
 }

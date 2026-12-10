@@ -210,9 +210,10 @@ $ cargo install --path crates/coderag-cli
 
 ## Languages
 
-Rust, Python, JavaScript, TypeScript, TSX, Go, Java, C, C++ — each behind a
-cargo feature (`lang-rust`, `lang-python`, ...) so downstream builds can
-compile a slim binary. `coderag languages` lists what your binary has.
+Rust, Python, JavaScript, TypeScript, TSX, Go, Java, C, C++, Ruby, C#, PHP,
+Kotlin, Zig, Swift, and Lua — each behind a cargo feature (`lang-rust`,
+`lang-python`, `lang-c-sharp`, ...) so downstream builds can compile a slim
+binary. `coderag languages` lists what your binary has.
 
 ## Design notes & honest limits
 
