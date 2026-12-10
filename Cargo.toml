@@ -7,7 +7,12 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/yingkitw/coderag"
+documentation = "https://docs.rs/coderag"
+readme = "README.md"
+homepage = "https://github.com/yingkitw/coderag"
 rust-version = "1.85"
+authors = ["Ying Kit WONG"]
+description = "CodeRAG is a tool for generating RAG datasets from code repositories."
 
 [workspace.dependencies]
 coderag = { path = "crates/coderag", version = "0.1.0", default-features = false }
