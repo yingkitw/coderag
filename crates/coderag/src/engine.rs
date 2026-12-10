@@ -933,6 +933,34 @@ mod tests {
     }
 
     #[test]
+    fn overlap_observation_tracks_overlap_and_df() {
+        let query_tokens = tokens::unique_tokens("parse quuxification absentterm");
+        let first_doc = tokens::unique_tokens("parse parse quuxification");
+        let second_doc = tokens::unique_tokens("parse noise");
+        let mut document_frequency = HashMap::new();
+
+        let first_overlap = observe_query_overlap_and_document_frequency(
+            &mut document_frequency,
+            &first_doc,
+            &query_tokens,
+        );
+        let second_overlap = observe_query_overlap_and_document_frequency(
+            &mut document_frequency,
+            &second_doc,
+            &query_tokens,
+        );
+
+        assert_eq!(first_overlap.len(), 2);
+        assert!(first_overlap.contains("parse"));
+        assert!(first_overlap.contains("quuxification"));
+        assert_eq!(second_overlap.len(), 1);
+        assert!(second_overlap.contains("parse"));
+        assert_eq!(document_frequency.get("parse"), Some(&2));
+        assert_eq!(document_frequency.get("quuxification"), Some(&1));
+        assert!(!document_frequency.contains_key("absentterm"));
+    }
+
+    #[test]
     fn idf_scoring_is_empty_safe() {
         let empty = HashSet::new();
         let doc = tokens::unique_tokens("pub fn parse() {}");

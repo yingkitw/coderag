@@ -42,6 +42,49 @@ fn setup_project() -> (TempDir, CodeRagConfig) {
     (dir, CodeRagConfig::default())
 }
 
+async fn lexical_scores_by_id(
+    engine: &Engine,
+    query: &str,
+    options: SearchOptions,
+) -> std::collections::HashMap<[u8; 16], f32> {
+    engine
+        .search(query, options)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|hit| (hit.chunk.id, hit.lexical))
+        .collect()
+}
+
+fn assert_filtered_lexical_matches_exact(
+    exact: &std::collections::HashMap<[u8; 16], f32>,
+    filtered: &std::collections::HashMap<[u8; 16], f32>,
+) {
+    assert!(
+        !filtered.is_empty(),
+        "filter unexpectedly matched no chunks"
+    );
+    for (id, filtered_lexical) in filtered {
+        let exact_lexical = exact
+            .get(id)
+            .expect("filtered hit should also appear in the broad exact search");
+        assert_eq!(
+            filtered_lexical.to_bits(),
+            exact_lexical.to_bits(),
+            "filtered lexical score differs from corpus-wide exact score"
+        );
+    }
+}
+
+fn broad_options() -> SearchOptions {
+    SearchOptions {
+        top_k: Some(50),
+        min_score: Some(0.0),
+        use_ann: Some(false),
+        ..Default::default()
+    }
+}
+
 #[tokio::test]
 async fn indexes_and_retrieves_relevant_code() {
     let (dir, config) = setup_project();
@@ -169,6 +212,13 @@ async fn idf_weighting_prefers_rare_query_terms_over_ubiquitous_tokens() {
         )
         .unwrap();
     }
+    // A symbol-less chunk containing a common query term must still affect
+    // corpus df even when SQL filters exclude it from the candidate set.
+    fs::write(
+        dir.path().join("src/notes.rs"),
+        "// parse noise parse noise parse noise parse noise parse noise\n",
+    )
+    .unwrap();
 
     let mut engine = Engine::open(dir.path(), CodeRagConfig::default()).unwrap();
     engine.index(IndexOptions::default()).await.unwrap();
@@ -199,33 +249,75 @@ async fn idf_weighting_prefers_rare_query_terms_over_ubiquitous_tokens() {
             .collect::<Vec<_>>()
     );
 
-    // IDF is a corpus statistic: narrowing the candidate set with a SQL
-    // filter must not recompute it over only the surviving rust chunks.
-    let unfiltered_lexical = hits
-        .iter()
-        .find(|hit| hit.chunk.symbol.as_deref() == Some("quuxification"))
-        .map(|hit| hit.lexical)
+    let broad_hits = engine
+        .search("pub fn parse quuxification", broad_options())
+        .await
         .unwrap();
-    let filtered = engine
+    assert!(
+        broad_hits
+            .iter()
+            .any(|hit| hit.chunk.path == "src/notes.rs" && hit.chunk.symbol.is_none()),
+        "fixture should include the symbol-less parse-noise chunk"
+    );
+    let symbol_hits = engine
         .search(
             "pub fn parse quuxification",
             SearchOptions {
-                top_k: Some(10),
-                language: Some("rust".into()),
-                ..Default::default()
+                symbols_only: true,
+                ..broad_options()
             },
         )
         .await
         .unwrap();
-    let filtered_lexical = filtered
-        .iter()
-        .find(|hit| hit.chunk.symbol.as_deref() == Some("quuxification"))
-        .map(|hit| hit.lexical)
-        .unwrap();
     assert!(
-        (filtered_lexical - unfiltered_lexical).abs() < 1e-6,
-        "filtered={filtered_lexical} unfiltered={unfiltered_lexical}"
+        symbol_hits.iter().all(|hit| hit.chunk.symbol.is_some()),
+        "symbols_only leaked a symbol-less chunk"
     );
+
+    // IDF is a corpus statistic and overlap reuse must be equivalent for the
+    // exact scan, SQL-subset scans, and post-candidate path filtering. Compare
+    // bit patterns rather than tolerances: the same corpus statistics and
+    // deterministic accumulation should produce exactly the same lexical score.
+    for query in [
+        "pub fn parse quuxification",
+        "parse quuxification absentterm",
+        "parse_noise quuxification",
+    ] {
+        let exact = lexical_scores_by_id(&engine, query, broad_options()).await;
+
+        let language_filtered = lexical_scores_by_id(
+            &engine,
+            query,
+            SearchOptions {
+                language: Some("rust".into()),
+                ..broad_options()
+            },
+        )
+        .await;
+        assert_filtered_lexical_matches_exact(&exact, &language_filtered);
+
+        let symbols_filtered = lexical_scores_by_id(
+            &engine,
+            query,
+            SearchOptions {
+                symbols_only: true,
+                ..broad_options()
+            },
+        )
+        .await;
+        assert_filtered_lexical_matches_exact(&exact, &symbols_filtered);
+
+        let path_filtered = lexical_scores_by_id(
+            &engine,
+            query,
+            SearchOptions {
+                path_glob: Some("src/zzz_target.rs".into()),
+                ..broad_options()
+            },
+        )
+        .await;
+        assert_filtered_lexical_matches_exact(&exact, &path_filtered);
+    }
 }
 
 #[tokio::test]
