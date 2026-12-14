@@ -1097,36 +1097,46 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 Experiment-specific entry points:
 
+\noindent\begin{minipage}{\textwidth}
 \begin{lstlisting}
 # H5: pinned-corpus latency benchmark (Table 1)
 cargo run --release -p coderag --example bench_search
+
+# H5: measured linear scaling across 540..8,640 chunks (Table 2)
+cargo run --release -p coderag --example bench_scaling
 
 # H7: slim build verification
 cargo install --path crates/coderag-cli \
   --no-default-features --features lang-rust
 cargo tree -p coderag-cli --no-default-features --features lang-rust
+\end{lstlisting}
+\end{minipage}
 
+\noindent\begin{minipage}{\textwidth}
+\begin{lstlisting}
 # H2/H6: golden retrieval benchmark (16 languages, 27 queries)
 cargo test -p coderag --test retrieval_fixtures
-
-# H3: rollup context economy (Section 6.3: 86.5% aggregate compression)
-cargo run -p coderag-cli -- index   # build the dogfood index first
-python3 thesis/measure_rollup_economy.py
-
-# H5: measured linear scaling across 540..8,640 chunks (Table 3)
-cargo run --release -p coderag --example bench_scaling
 
 # H2: scoring ablation — vector-only vs hybrid vs lexical-only
 cargo run --release -p coderag --example bench_quality
 
 # MH: chunking-strategy ablation — syntax vs naive line windows
 cargo run --release -p coderag --example bench_chunking
+\end{lstlisting}
+\end{minipage}
+
+\noindent\begin{minipage}{\textwidth}
+\begin{lstlisting}
+# H3: rollup context economy (Section 6.3: 86.5% aggregate compression)
+cargo run -p coderag-cli -- index   # build the dogfood index first
+python3 thesis/measure_rollup_economy.py
 
 # dogfood: index this repository and query it
 cargo run -p coderag-cli -- index
 cargo run -p coderag-cli -- search "inverse document frequency"
 cargo run -p coderag-cli -- outline crates/coderag/src/engine.rs
 \end{lstlisting}
+\end{minipage}
 
 Measured-coverage summary at the time of writing: 90.93\% total lines
 (\texttt{cargo llvm-cov --workspace}), 98.70\% on the grammar registry,
