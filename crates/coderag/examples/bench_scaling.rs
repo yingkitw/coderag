@@ -18,7 +18,7 @@ use tempfile::TempDir;
 
 const FUNCTIONS_PER_FILE: usize = 6;
 const QUERIES: usize = 4;
-const ITERATIONS: usize = 30;
+const ITERATIONS: usize = 100;
 
 fn write_corpus(root: &std::path::Path, files: usize) -> Result<()> {
     std::fs::create_dir_all(root.join("src"))?;

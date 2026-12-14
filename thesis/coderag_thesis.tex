@@ -68,14 +68,14 @@ similarity fails; hierarchical parent rollups --- deterministic
 structural summaries that concurrent LLM-based work
 \cite{sounthiraraj2025hcgs,tawosi2025metarag} shows carry measurable
 retrieval value --- are delivered at zero inference cost, compressing
-parent scope content by 86.5\% in aggregate on the project's own
+parent scope content by 86.8\% in aggregate on the project's own
 repository;
 unchanged-file reindexing performs no
 work; exact cosine search answers with
 single-digit-millisecond median latency on a pinned 1{,}080-chunk corpus
-(4.7--8.9\,ms across two measurement sessions) and scales linearly as
-\emph{measured} across a 16$\times$ corpus-size range (latency ratio
-2.04--2.12$\times$ per doubling); the
+(4.7--8.9\,ms across two measurement sessions) and scales approximately
+linearly across a 16$\times$ corpus-size range (per-doubling latency
+ratios $1.76$--$2.10\times$ above $10^3$ chunks); the
 approximate mirror is bit-exact on the golden benchmark; and feature-gated
 grammars span a 3.73$\times$ binary-size range (9.57--35.67\,MiB).
 Ablation evidence isolates the design decisions: the hybrid scoring
@@ -728,10 +728,10 @@ of the per-file parse, no model involvement of any kind.
 
 \textbf{Context economy.} To quantify the context savings rollups provide, we
 measured the index of this thesis's own repository (dogfood corpus,
-December 2026): across 60 parent outline nodes, rollup text totals
-52{,}826 bytes against 391{,}270 bytes of the source spans those parents
-describe --- an aggregate compression of 86.5\% (median per-node ratio
-0.21; file-level nodes median 0.15). In other words, the parent context
+December 2026): across 64 parent outline nodes, rollup text totals
+55{,}201 bytes against 416{,}739 bytes of the source spans those parents
+describe --- an aggregate compression of 86.8\% (median per-node ratio
+0.20; file-level nodes median 0.15). In other words, the parent context
 attached to a hit costs roughly one-seventh the bytes of reading the
 parent scope itself, and unlike the LLM-written condensation of Meta-RAG
 \cite{tawosi2025metarag} (79.8\% average at generation cost), this
@@ -756,7 +756,7 @@ the report counters.
 \textbf{Results.} A no-op run reports all files unchanged and performs no
 embedding calls; a single-file edit re-embeds exactly that file; deletions
 cascade (chunks, vectors, outlines removed). On this repository itself
-(${\sim}20$ Rust sources), a warm no-op \texttt{coderag index} completes
+(28 Rust sources), a warm no-op \texttt{coderag index} completes
 in well under a second.
 
 \textbf{Verdict.} H4 supported.
@@ -812,20 +812,24 @@ milliseconds on $10^3$ chunks in both measurement sessions
 \toprule
 \textbf{chunks} & \textbf{indexing} & \textbf{search median} & \textbf{per 1k chunks} & \textbf{latency ratio} \\
 \midrule
-540   & 78.3\,ms    & 2.179\,ms  & 4.04\,ms & --- \\
-1{,}080 & 144.0\,ms  & 4.450\,ms  & 4.12\,ms & 2.04$\times$ \\
-2{,}160 & 322.4\,ms  & 9.452\,ms  & 4.38\,ms & 2.12$\times$ \\
-4{,}320 & 678.6\,ms  & 19.669\,ms & 4.55\,ms & 2.08$\times$ \\
-8{,}640 & 1{,}833.1\,ms & 41.112\,ms & 4.76\,ms & 2.09$\times$ \\
+540   & 99.7\,ms     & 5.092\,ms  & 9.429\,ms & --- \\
+1{,}080 & 213.7\,ms   & 5.531\,ms  & 5.122\,ms & 1.09$\times$ \\
+2{,}160 & 337.0\,ms   & 11.608\,ms & 5.374\,ms & 2.10$\times$ \\
+4{,}320 & 979.2\,ms   & 20.421\,ms & 4.727\,ms & 1.76$\times$ \\
+8{,}640 & 1{,}621.1\,ms & 38.297\,ms & 4.433\,ms & 1.88$\times$ \\
 \bottomrule
 \end{tabular}
 \caption{Measured scaling on geometrically doubling synthetic corpora
 (\texttt{bench\_scaling}, 2026-12-14, same machine as
-Table~\ref{tab:latency}). The latency ratio per corpus doubling stays in
-$2.04$--$2.12\times$ --- linearity is measured, not asserted --- while
-the per-1k-chunk cost drifts only mildly upward (4.04$\to$4.76\,ms) as
-the working set outgrows caches. Exact search remains interactive
-(${\sim}41$\,ms) at $8.6{\times}10^3$ chunks; linear extrapolation
+Table~\ref{tab:latency}). Per-doubling latency ratios are
+$1.09$--$2.10\times$; above $10^3$ chunks they stay in the
+$1.76$--$2.10\times$ band --- consistent with linear scaling, with the
+smallest size dominated by fixed overheads. The per-1k-chunk cost is
+roughly constant (${\approx}4.4$--$5.4$\,ms) once the corpus exceeds
+$10^3$ chunks. Repeated runs on this shared machine shift absolute
+latencies by up to ${\sim}2\times$ under load without changing the
+qualitative picture. Exact search remains interactive
+(${\sim}38$\,ms) at $8.6{\times}10^3$ chunks; linear extrapolation
 places $10^5$ chunks at roughly half a second per cold query, the honest
 boundary of the exact design --- beyond that the mirror seam exists.}
 \label{tab:scaling}
@@ -836,8 +840,8 @@ master hypothesis: the winning fix was \emph{not} a bigger index or a new
 dependency but removing redundant re-tokenization, a structure-respecting
 change that preserves exactness and determinism.
 
-\textbf{Verdict.} H5 supported in the measured range, with linear scaling
-now \emph{measured} across a 16$\times$ size range
+\textbf{Verdict.} H5 supported in the measured range, with approximately
+linear scaling \emph{measured} across a 16$\times$ size range
 (Table~\ref{tab:scaling}) rather than extrapolated.
 
 \subsection{Experiment for H6: approximate-mirror fidelity}
@@ -1035,7 +1039,7 @@ most valuable missing experiment.
   generation sublinear, is unimplemented future work behind the same
   store seam.
   \item \textbf{Per-grammar cost unaudited.} Table~\ref{tab:footprint}
-  aggregates fifteen grammars; individual cost and a principled default
+  aggregates all sixteen grammars; individual cost and a principled default
   policy are open.
   \item \textbf{No comparative benchmark} against adjacent engines
   (Section~\ref{sec:discussion}) --- the largest missing evidence.
