@@ -39,6 +39,10 @@ the bottom.
 
 ## Done
 
+- [x] **Quality/performance experiment harnesses** (2026-12-14): three measurement examples — `bench_quality` (scoring ablation: hybrid dominates single channels at symbol granularity, MRR 0.965 vs 0.947/0.939), `bench_scaling` (measured linear scaling 540→8,640 chunks, latency ratio 2.04–2.12×/doubling), `bench_chunking` (syntax vs naive lines A/B: recall parity — honest negative — but −32% context bytes per correct hit). New `index.chunker` strategy seam (`syntax`/`lines`) with byte-coverage unit tests. Golden expectations extracted to shared `goldens.rs`. Thesis updated with all three experiments.
+
+
+
 - 2026-12-10 — Grammar footprint measurement + slim builds: the CLI now
   forwards every `lang-*` feature to the library, with the workspace
   dependency inheriting `default-features = false`; default CLI behavior

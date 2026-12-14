@@ -190,11 +190,14 @@ impl Engine {
         std::fs::create_dir_all(&dir)?;
         let store = SqliteStore::open(&dir.join("index.db"))?;
         let provider = provider_from_config(&config)?;
-        let chunker = Chunker::new(ChunkOptions {
-            max_chunk_chars: config.index.max_chunk_chars,
-            min_chunk_chars: config.index.min_chunk_chars,
-            preamble_chars: config.index.preamble_chars,
-        });
+        let chunker = Chunker::with_strategy(
+            ChunkOptions {
+                max_chunk_chars: config.index.max_chunk_chars,
+                min_chunk_chars: config.index.min_chunk_chars,
+                preamble_chars: config.index.preamble_chars,
+            },
+            config.index.chunker,
+        );
         #[cfg(feature = "ann")]
         store
             .enable_ann(provider.dimensions())

@@ -17,7 +17,7 @@
 //! Nothing is silently dropped: any byte span not covered by a definition is
 //! emitted as a `block` chunk when it exceeds `min_chunk_chars`.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Parser};
 
 use crate::error::{Error, Result};
@@ -119,15 +119,42 @@ struct Section {
     headers: String,
 }
 
+/// Chunking strategy selection.
+///
+/// `Lines` exists as an evaluation baseline: it reproduces the fixed
+/// line-window chunking used by most retrieval demos, with no syntax
+/// awareness, no symbol extraction, and no inherited context. It is not
+/// recommended for production use — it exists so the quality cost of
+/// structure-ignoring chunking is measurable against the syntax-aligned
+/// default under identical embedding and scoring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChunkStrategy {
+    /// Syntax-aware, definition-aligned chunking (default).
+    #[default]
+    Syntax,
+    /// Naive fixed line windows under the same byte budget.
+    Lines,
+}
+
 /// Syntax-aware chunker over the compiled-in tree-sitter grammars.
 pub struct Chunker {
     opts: ChunkOptions,
+    strategy: ChunkStrategy,
 }
 
 impl Chunker {
     /// Creates a chunker with the given options.
     pub fn new(opts: ChunkOptions) -> Self {
-        Self { opts }
+        Self {
+            opts,
+            strategy: ChunkStrategy::Syntax,
+        }
+    }
+
+    /// Creates a chunker with an explicit strategy.
+    pub fn with_strategy(opts: ChunkOptions, strategy: ChunkStrategy) -> Self {
+        Self { opts, strategy }
     }
 
     /// Whether the path's language is compiled in.
@@ -143,6 +170,9 @@ impl Chunker {
     pub fn chunk(&self, path: &str, src: &str) -> Result<Vec<Chunk>> {
         let lang = langs::by_extension(std::path::Path::new(path))
             .ok_or_else(|| Error::UnsupportedLanguage(std::path::PathBuf::from(path)))?;
+        if self.strategy == ChunkStrategy::Lines {
+            return Ok(self.chunk_lines(path, src, lang));
+        }
         let mut parser = Parser::new();
         parser
             .set_language(&lang.language)
@@ -216,6 +246,59 @@ impl Chunker {
             });
         }
         Ok(chunks)
+    }
+
+    /// Naive fixed line windows: greedily packs whole lines under
+    /// `max_chunk_chars`, with no syntax awareness, no symbols, and no
+    /// inherited context. A single line longer than the budget becomes its
+    /// own chunk; a trailing undersized window is merged into its
+    /// predecessor so coverage stays complete.
+    fn chunk_lines(&self, path: &str, src: &str, lang: &LangDef) -> Vec<Chunk> {
+        let mut windows: Vec<(u32, u32, String)> = Vec::new(); // (start, end, text)
+        let mut current = String::new();
+        let mut start_line = 1u32;
+        for (index, line) in src.lines().enumerate() {
+            let line_no = index as u32 + 1;
+            if !current.is_empty() && current.len() + line.len() + 1 > self.opts.max_chunk_chars {
+                windows.push((start_line, line_no - 1, std::mem::take(&mut current)));
+                start_line = line_no;
+            }
+            current.push_str(line);
+            current.push('\n');
+        }
+        if !current.trim().is_empty() {
+            let end_line = src.lines().count() as u32;
+            windows.push((start_line, end_line, current));
+        }
+        // Merge a trailing undersized window into its predecessor.
+        if windows.len() > 1
+            && windows
+                .last()
+                .is_some_and(|(_, _, t)| t.trim().len() < self.opts.min_chunk_chars)
+        {
+            let (start, end, text) = windows.pop().expect("non-empty");
+            let last = windows.last_mut().expect("non-empty");
+            last.1 = end;
+            last.2.push_str(&text);
+            let _ = start;
+        }
+        windows
+            .into_iter()
+            .map(|(start, end, text)| {
+                let content = text.trim_end();
+                Chunk {
+                    id: chunk_id(path, start, end, content),
+                    path: path.to_string(),
+                    language: lang.name.to_string(),
+                    symbol: None,
+                    kind: "lines".to_string(),
+                    start_line: start,
+                    end_line: end,
+                    content: content.to_string(),
+                    context: String::new(),
+                }
+            })
+            .collect()
     }
 
     /// Builds `block` sections for spans not covered by any definition.
@@ -582,6 +665,82 @@ fn normalize_preamble(text: &str, cap: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn line_chunker(max_chunk_chars: usize) -> Chunker {
+        Chunker::with_strategy(
+            ChunkOptions {
+                max_chunk_chars,
+                ..Default::default()
+            },
+            ChunkStrategy::Lines,
+        )
+    }
+
+    #[test]
+    fn lines_strategy_packs_windows_under_budget() {
+        let src: String = (0..40)
+            .map(|i| format!("let x{i} = compute_value_{i}(input);\n"))
+            .collect();
+        let chunks = line_chunker(200)
+            .chunk("src/demo.rs", &src)
+            .expect("chunked");
+        assert!(
+            chunks.len() > 1,
+            "40 lines should split under a 200-byte budget"
+        );
+        assert!(
+            chunks.iter().all(|c| c.content.len() <= 200),
+            "every window respects the byte budget: {:?}",
+            chunks.iter().map(|c| c.content.len()).collect::<Vec<_>>()
+        );
+        assert!(chunks
+            .iter()
+            .all(|c| c.symbol.is_none() && c.kind == "lines"));
+        assert!(
+            chunks.iter().all(|c| c.context.is_empty()),
+            "no inherited context"
+        );
+    }
+
+    #[test]
+    fn lines_strategy_covers_every_byte() {
+        let src = "fn alpha() {\n    one();\n}\n\nfn beta() {\n    two();\n}\n";
+        let chunks = line_chunker(24).chunk("src/demo.rs", src).expect("chunked");
+        let reassembled: String = chunks.iter().map(|c| format!("{}\n", c.content)).collect();
+        assert_eq!(reassembled, src, "windows concatenate back to the source");
+        // Windows are contiguous and ordered.
+        for pair in chunks.windows(2) {
+            assert_eq!(pair[0].end_line + 1, pair[1].start_line);
+        }
+    }
+
+    #[test]
+    fn lines_strategy_merges_tiny_trailing_window() {
+        // One long window plus a two-line tail that falls below the minimum.
+        let body: String = (0..20)
+            .map(|i| format!("statement_number_{i}();\n"))
+            .collect();
+        let src = format!("{body}x;\n");
+        let chunks = line_chunker(400)
+            .chunk("src/demo.rs", &src)
+            .expect("chunked");
+        assert!(
+            chunks
+                .iter()
+                .all(|c| c.content.len() >= 24 || chunks.len() == 1),
+            "no undersized trailing window survives"
+        );
+        assert!(
+            chunks.last().is_some_and(|c| c.content.contains("x;")),
+            "tail content is not lost"
+        );
+    }
+
+    #[test]
+    fn lines_strategy_errors_on_unsupported_language() {
+        let result = line_chunker(200).chunk("src/demo.unknownext", "anything");
+        assert!(result.is_err());
+    }
 
     #[test]
     fn chunks_rust_definitions() {

@@ -1,0 +1,1141 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.6cm]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{float}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+\usepackage{caption}
+\usepackage{microtype}
+\usepackage[numbers,sort&compress]{natbib}
+\setlength{\bibsep}{1.5pt plus 0.5pt}
+\emergencystretch=2em
+
+\hypersetup{colorlinks=true, linkcolor=black, citecolor=blue!50!black, urlcolor=blue!50!black}
+
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  breaklines=true,
+  frame=single,
+  framesep=2mm,
+  xleftmargin=4mm,
+  backgroundcolor=\color{gray!6},
+  rulecolor=\color{gray!40}
+}
+
+\newcounter{hypothesis}
+\newcommand{\hyp}[3]{% status, name, body --- kept on one page
+  \refstepcounter{hypothesis}%
+  \par\medskip\noindent\begin{minipage}{\textwidth}
+  \paragraph{H\thehypothesis\;\textnormal{(#1)} --- #2.}#3\par
+  \end{minipage}\medskip}
+
+\title{\textbf{CodeRAG: Embeddable, Offline-First Code Retrieval\\with Hierarchical Structural Context}\\[4pt]
+\large A Systems Thesis on Retrieval as a Library for Coding Agents}
+\author{Ying Kit Wong\\
+\small \url{https://github.com/yingkitw/coderag}}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Coding agents need retrieval over the repositories they edit, yet the
+retrieval layer is today either an afterthought (line-based chunking glued
+to an embedding API), a platform that owns the developer's workflow, or a
+neural engine whose first act is a model download. This thesis presents
+\textbf{CodeRAG}, a retrieval engine for codebases designed as an
+embeddable Rust library rather than a service. CodeRAG treats retrieval as
+a systems problem under one master hypothesis: \emph{retrieval quality for
+code is governed by structure fidelity} --- the degree to which chunk
+boundaries, context, scoring, and storage respect the syntax tree of the
+corpus. From this hypothesis we derive and evaluate seven falsifiable
+sub-hypotheses covering definition-aligned chunking with a no-byte-loss
+invariant, IDF-weighted hybrid scoring, hierarchical parent rollups,
+incremental indexing, brute-force vector search at codebase scale,
+approximate-search fidelity, and grammar-controlled binary footprint. All
+seven are evaluated against the production implementation using its own
+regression harnesses and pinned benchmarks: definition-aligned chunking
+covers every corpus byte across sixteen languages; hybrid scoring with
+search-time IDF places rare-identifier chunks first where pure vector
+similarity fails; hierarchical parent rollups --- deterministic
+structural summaries that concurrent LLM-based work
+\cite{sounthiraraj2025hcgs,tawosi2025metarag} shows carry measurable
+retrieval value --- are delivered at zero inference cost, compressing
+parent scope content by 86.5\% in aggregate on the project's own
+repository;
+unchanged-file reindexing performs no
+work; exact cosine search answers with
+single-digit-millisecond median latency on a pinned 1{,}080-chunk corpus
+(4.7--8.9\,ms across two measurement sessions) and scales linearly as
+\emph{measured} across a 16$\times$ corpus-size range (latency ratio
+2.04--2.12$\times$ per doubling); the
+approximate mirror is bit-exact on the golden benchmark; and feature-gated
+grammars span a 3.73$\times$ binary-size range (9.57--35.67\,MiB).
+Ablation evidence isolates the design decisions: the hybrid scoring
+combination outranks either channel alone at symbol granularity, and ---
+reported as an honest negative result --- naive line-window chunking
+matches structure-aligned recall on distinctive-vocabulary corpora while
+costing 48\% more context bytes per correct answer, sharpening the
+master hypothesis into a claim about precision and capability rather than
+recall itself. The
+results support the refined hypothesis and position structure fidelity as
+a measurable design axis for code-retrieval systems. CodeRAG is published as
+open source (Apache-2.0) on crates.io.
+\end{abstract}
+
+\tableofcontents
+\listoffigures
+\listoftables
+\newpage
+
+\section{Introduction}
+
+\subsection{The missing layer}
+
+Language-model agents that edit software --- typified by SWE-agent
+\cite{yang2024sweagent} and the systems evaluated on SWE-bench
+\cite{jimenez2024swebench} --- must repeatedly answer the question
+\emph{``where in this repository is the code relevant to my task?''} The
+quality of that answer bounds the quality of everything downstream: a
+retrieved context window that misses the defining function, or that
+fragments it across a line boundary, degrades generation regardless of the
+model's reasoning ability. Structure-aware chunking alone was recently
+shown to improve repository-level retrieval Recall@5 by 4.3 points and
+SWE-bench Pass@1 by 2.67 points \cite{cast2025}, evidence that the
+retrieval layer is not a commodity but a determinant of end-task
+performance.
+
+Despite this, the retrieval layer for code exists today in three forms,
+none designed to be \emph{embedded} in an agent as a library dependency:
+
+\begin{enumerate}
+  \item \textbf{Ad-hoc pipelines}: scripts that split files by line count
+  or token budget and assume a hosted embedding API. Retrieval quality ---
+  chunk boundaries, scoring, freshness --- is an afterthought.
+  \item \textbf{Platforms}: code-search and assistant products that index
+  the corpus inside a server the user must deploy or a cloud account the
+  user must trust. The agent's context is mediated by infrastructure it
+  does not control.
+  \item \textbf{Neural local engines}: recent Rust crates (e.g.\
+  \texttt{semtree}, \texttt{ripvec}, \texttt{soma-search-core}) embed
+  locally with transformer or static models, but their first use requires
+  a model download, and some hold no durable index at all.
+\end{enumerate}
+
+CodeRAG is built on the position that a fourth form is missing: the
+retrieval layer as a \emph{library}, with the operational character of
+SQLite --- embedded, transactional, durable, zero-administration --- and a
+correctness character strict enough that agents can rely on it without
+supervision.
+
+\subsection{Contributions}
+
+This thesis makes the following contributions:
+
+\begin{enumerate}
+  \item[\textbf{C1}] \textbf{A unifying framework} (Section~\ref{sec:hyp}):
+  the master hypothesis that retrieval quality for code is governed by
+  \emph{structure fidelity}, with seven falsifiable sub-hypotheses as its
+  consequences, each stated before its experiment with a falsifier.
+  \item[\textbf{C2}] \textbf{System design} (Section~\ref{sec:design}): the
+  architecture of CodeRAG --- definition-aligned chunking under a
+  no-byte-loss invariant, a hierarchical outline tree whose parents carry
+  structural rollups of their children, pluggable embedding providers
+  behind one trait, and a single-file SQLite store with transactional
+  format migrations.
+  \item[\textbf{C3}] \textbf{Experimental evidence}
+  (Section~\ref{sec:experiments}): evaluation of all seven hypotheses
+  against the production implementation, including pinned-corpus latency
+  measurements, a sixteen-language golden retrieval benchmark, and
+  binary-size/compile-cost measurements of feature-gated grammars.
+  \item[\textbf{C4}] \textbf{Honest negative results and limits}
+  (Section~\ref{sec:discussion}): where structure fidelity does not pay,
+  what brute-force search costs, and what remains unmeasured.
+\end{enumerate}
+
+\subsection{Novelty claims}
+
+\begin{itemize}
+  \item[\textbf{N1}] \emph{Deterministic hierarchical rollups as attached
+  retrieval context.} Concurrent 2025 work establishes that hierarchical,
+  child-aware summarization improves retrieval (HCGS
+  \cite{sounthiraraj2025hcgs}, Meta-RAG \cite{tawosi2025metarag};
+  Section~\ref{sec:related}, Thread~4), but realizes it exclusively with
+  LLM-written summaries inside pipelines. CodeRAG's distinct and, to our
+  knowledge, undocumented combination is: rollups generated by
+  \emph{deterministic structural rules} at zero inference cost and with
+  byte-exact reproducibility, extracted deterministically from the
+  \emph{syntax-containment tree}, \emph{attached
+  directly to hybrid-search hits} as retrieval context, and
+  \emph{persisted incrementally} in an embeddable single-file index.
+  Aider's repository map \cite{gauthier2023repomap} (Thread~5) is the
+  closest industrial analogue but carries no hierarchy and is not
+  persisted. The novelty claim is therefore positional, not
+  vacuous: hierarchical summarization itself is concurrent prior art ---
+  its deterministic, embedded, retrieval-attached realization is the
+  contribution.
+  \item[\textbf{N2}] \emph{The no-byte-loss invariant as a chunking
+  contract.} cAST \cite{cast2025} defines structure-aware chunking goals
+  (syntactic integrity, information density, language invariance) but does
+  not require corpus coverage completeness. CodeRAG's invariant --- every
+  byte of every indexed file appears in exactly one chunk, with leftover
+  spans materialized as explicit \texttt{block} chunks --- is, to our
+  knowledge, undocumented as a tested contract in the retrieval literature.
+  \item[\textbf{N3}] \emph{Zero-download offline operation as a design
+  point.} Existing local engines trade network dependence for model
+  dependence. A deterministic hashed embedding provider that requires no
+  parameters, no download, and no key --- explicitly positioned as a
+  lexical baseline rather than a neural substitute --- is undocumented in
+  the code-retrieval literature we surveyed.
+\end{itemize}
+
+\section{Hypotheses}
+\label{sec:hyp}
+
+\paragraph{Master hypothesis (MH).}
+\emph{Retrieval quality for code is governed by structure fidelity: the
+degree to which chunk boundaries, context, scoring, and storage respect
+the syntax tree of the corpus. Systems that maximize structure fidelity
+retain retrieval quality under offline operation, incremental updates, and
+corpus growth; systems that sacrifice it degrade along each of those
+axes.}
+
+The master hypothesis is not directly falsifiable --- it is a framework.
+Its value is that the following sub-hypotheses are consequences of it, and
+each is falsifiable on its own. If several of them fail, MH is wrong.
+
+\hyp{executed $\checkmark$}{definition-aligned chunking covers the corpus without loss}{
+\textbf{Prediction.} A chunker aligned to tree-sitter definition nodes,
+extended to attach doc comments and the file preamble, can chunk every
+file in a sixteen-language corpus such that concatenating the chunks
+reproduces the file byte-for-byte (modulo chunk ordering), while each
+chunk remains within a configurable size budget or is decomposed along
+nested-definition boundaries.\\
+\textbf{Proof strategy.} The chunker's own invariant tests plus the golden
+retrieval corpus: sixteen languages, oversized containers forced to
+decompose, gap spans asserted to materialize as \texttt{block} chunks.\\
+\textbf{Falsifier.} Any indexed file whose bytes are not fully covered by
+chunks, or any oversized definition emitted unsplit.\\
+\textbf{Status:} executed --- Section~\ref{sec:exp-chunking}.}
+
+\hyp{executed $\checkmark$}{IDF-weighted hybrid scoring ranks rare identifiers correctly}{
+\textbf{Prediction.} A hybrid score that weights lexical coverage by
+corpus inverse document frequency ranks a chunk containing a rare query
+identifier above chunks matching only ubiquitous syntax terms, where pure
+vector similarity or unweighted lexical coverage does not.\\
+\textbf{Proof strategy.} Controlled-corpus regression test with
+engineered document frequencies (the \texttt{quuxification} fixture);
+bit-exact comparison of lexical scores across filtered and unfiltered
+searches.\\
+\textbf{Falsifier.} The rare-term chunk failing to outrank the
+ubiquitous-term chunk, or lexical scores changing under SQL filters
+(proving document frequency is not corpus-wide).\\
+\textbf{Status:} executed --- Section~\ref{sec:exp-idf}.}
+
+\hyp{executed $\checkmark$}{parent rollups deliver hierarchical context at zero marginal model cost}{
+\textbf{Prediction.} Structural summaries of a symbol tree can be computed
+deterministically at index time, such that every search hit carries the
+rollup of its enclosing parent --- one level up describing what the next
+level down does --- with no inference cost, no network, and no re-embedding
+when the format is backfilled onto an existing index.\\
+\textbf{Proof strategy.} Outline-tree unit tests (rollup containment,
+nested containment, node-id stability under line shifts), v1$\to$v2 index
+migration with backfill that does not touch embedding columns.\\
+\textbf{Falsifier.} Rollup generation requiring a model call, or backfill
+re-embedding unchanged files.\\
+\textbf{Status:} executed for the cost/mechanism claim
+(Section~\ref{sec:exp-rollups}); the downstream generation-quality claim
+remains proposed --- see H8 in Section~\ref{sec:limitations}.}
+
+\hyp{executed $\checkmark$}{incremental indexing cost is proportional to change size}{
+\textbf{Prediction.} Re-indexing a repository in which no file changed
+performs no embedding work and no chunk replacement; an edit to one file
+re-embeds only that file's chunks; deletion cascades remove orphaned rows.\\
+\textbf{Proof strategy.} Integration tests asserting per-category counts
+(new, changed, unchanged, removed) across repeated index runs.\\
+\textbf{Falsifier.} A no-op index run performing embedding calls or
+rewriting rows.\\
+\textbf{Status:} executed --- Section~\ref{sec:exp-incremental}.}
+
+\hyp{executed $\checkmark$}{brute-force cosine is adequate at codebase scale}{
+\textbf{Prediction.} Exact cosine similarity over vectors loaded from
+SQLite, parallelized over cores, answers hybrid queries in single-digit
+milliseconds on a corpus of order $10^3$ chunks, and scales linearly to
+order $10^5$ chunks within interactive latency bounds --- making an
+approximate index an optimization rather than a requirement at codebase
+scale.\\
+\textbf{Proof strategy.} Pinned-corpus benchmark (180 files, 1{,}080
+chunks) measuring median end-to-end search latency, with diagnostics
+isolating record loading, lexical scanning, and document-frequency
+collection.\\
+\textbf{Falsifier.} Median latency above 100\,ms on the pinned corpus, or
+super-linear scaling in the measured range.\\
+\textbf{Status:} executed --- Section~\ref{sec:exp-latency}.}
+
+\hyp{executed $\checkmark$}{the approximate mirror preserves golden-set ranking}{
+\textbf{Prediction.} Routing unfiltered queries through a sqlite-vec
+\texttt{vec0} mirror synchronized in the same transaction as chunk rows
+returns identical results to the exact scan on the golden retrieval
+benchmark, with bounded divergence (recall@10 $\geq 0.90$) on a larger
+synthetic corpus.\\
+\textbf{Proof strategy.} Bit-exact parity test on the golden benchmark in
+both configurations; recall measurement on a 1{,}200-chunk synthetic
+corpus.\\
+\textbf{Falsifier.} Any golden query differing between exact and
+approximate paths.\\
+\textbf{Status:} executed --- Section~\ref{sec:exp-ann}.}
+
+\hyp{executed $\checkmark$}{feature-gated grammars control binary footprint}{
+\textbf{Prediction.} Compiling tree-sitter grammars behind per-language
+cargo features allows a downstream build to include exactly one grammar,
+producing a binary materially smaller than the all-language default, with
+the marginal compile cost of the full grammar set measurable.\\
+\textbf{Proof strategy.} Thin-LTO stripped release builds in a fresh
+target directory: rust-only versus all-language, binary size and wall
+time; \texttt{cargo tree} verification that the slim build links only the
+Rust grammar.\\
+\textbf{Falsifier.} A rust-only build that links other grammars, or is
+not materially smaller.\\
+\textbf{Status:} executed --- Section~\ref{sec:exp-footprint}.}
+
+\section{Background}
+\label{sec:background}
+
+\paragraph{Retrieval-augmented generation.}
+RAG combines parametric memory (model weights) with non-parametric memory
+(a retrieved index) and was introduced for knowledge-intensive NLP by
+Lewis et al.\ \cite{lewis2020rag}, building on dense passage retrieval
+\cite{karpukhin2020dpr}, where a dual-encoder retriever replaced BM25 as
+the first-stage retriever for open-domain question answering. The
+retrieval step is upstream of everything the generator does: errors in
+retrieval cannot be corrected downstream.
+
+\paragraph{Code search and code embeddings.}
+Semantic code search --- retrieving code from natural-language queries ---
+was benchmarked at scale by CodeSearchNet \cite{husain2019codesearchnet},
+and bimodal pre-trained models such as CodeBERT \cite{feng2020codebert}
+and contrastively trained text/code embeddings
+\cite{neelakantan2022embeddings} established that neural representations
+outperform lexical baselines on NL$\to$code retrieval. These results
+concern \emph{representation quality}; they are silent on how code should
+be \emph{divided} into retrievable units, how indexes stay fresh, or how
+retrieval operates without a network.
+
+\paragraph{Tree-sitter.}
+Tree-sitter is an incremental GLR parser generator used in editors and
+analysis tools, with grammars for most industrial languages
+\cite{brunsfeld2018treesitter}. It produces concrete syntax trees that
+retain every token --- the property that makes a no-byte-loss invariant
+implementable.
+
+\paragraph{Approximate nearest neighbor search.}
+Exact $k$-NN in high dimensions costs $O(nd)$ per query for $n$ vectors of
+dimension $d$. HNSW \cite{malkov2016hnsw} established graph-based
+approximate search with logarithmic scaling, and is the default index in
+most vector databases. sqlite-vec \cite{garcia2024sqlitevec} takes the
+opposite position: a SQLite extension that keeps vectors in the same file
+and transaction as the rows they describe, performing exact SIMD scans ---
+acceptable precisely when $n$ is small, which is the regime this thesis
+claims codebases occupy.
+
+\paragraph{Hybrid retrieval.}
+Fusing lexical and semantic scores outperforms either alone across
+domains; Bruch et al.\ \cite{bruch2023fusion} show that a convex
+combination of normalized scores is sample-efficient and outperforms
+reciprocal rank fusion. CodeRAG's scorer is a convex combination in this
+family, extended with an exact-symbol bonus and a per-file diversity cap.
+
+\section{Related Work}
+\label{sec:related}
+
+\subsection{Thread 1: dense retrieval and RAG foundations}
+The line from DPR \cite{karpukhin2020dpr} through RAG
+\cite{lewis2020rag} established retrieval as a first-class model input,
+but both assume a corpus of natural-language passages, an indexed form
+that never changes during evaluation, and network-class infrastructure.
+\emph{Gap: nothing in this lineage addresses corpora that are edited
+continuously, must be indexed incrementally, or must be searched offline.}
+
+\subsection{Thread 2: neural code representations}
+CodeSearchNet \cite{husain2019codesearchnet}, CodeBERT
+\cite{feng2020codebert}, and contrastive text/code embeddings
+\cite{neelakantan2022embeddings} measure representation quality against
+fixed benchmarks of function-granularity units --- implicitly assuming the
+chunking question is already answered, and answered as ``whole functions''.
+\emph{Gap: chunking is treated as preprocessing, not as a design decision
+with correctness criteria; oversized definitions, nested structure, and
+corpus coverage are out of scope.}
+
+\subsection{Thread 3: chunking as a first-class decision}
+cAST \cite{cast2025} is the closest prior work and the most important
+external validation of CodeRAG's premise: recursive AST-aligned chunking
+with sibling merging improved Recall@5 by 4.3 points on RepoEval retrieval
+and Pass@1 by 2.67 points on SWE-bench generation, using language-invariant
+rules. CodeRAG differs in three ways: (i) chunks carry the file preamble
+and parent headers as inherited context; (ii) coverage is a tested
+invariant rather than a design goal --- leftover bytes become explicit
+chunks; (iii) chunking is one component of a persistent system (index,
+scoring, outlines) rather than a standalone algorithm.
+\emph{Gap remaining: no published chunker states or tests a byte-coverage
+contract.}
+
+\subsection{Thread 4: hierarchical repository summarization}
+The most direct prior art for parent summaries emerged in 2024--2025, and
+it validates the hierarchical premise while occupying a different design
+point. RepoHyper \cite{phan2024repohyper} constructs a repo-level semantic
+graph over function and class units and retrieves by expansion over it;
+RLCoder \cite{wang2024rlcoder} trains a retriever by reinforcement for
+repository-level completion. Closest to CodeRAG's rollups, HCGS
+\cite{sounthiraraj2025hcgs} generates hierarchical summaries bottom-up in
+which \emph{parent summaries incorporate their children's summaries} ---
+reporting up to 82\% relative improvement in top-1 retrieval precision on
+large codebases --- and Meta-RAG \cite{tawosi2025metarag} condenses
+codebases by an average of 79.8\% into recursive file/class/function
+summaries, achieving state-of-the-art file-level bug localization (84.67\%
+on SWE-bench Lite). Both systems establish that hierarchical,
+child-aware summarization carries measurable retrieval value. They also
+share two properties that define the open design point: (i) summaries are
+\emph{LLM-written}, so generation cost is paid on every corpus change,
+output is nondeterministic across models and runs, and summary--structure
+misalignment itself requires validation-and-repair passes (Meta-RAG
+re-orders or updates summaries that fail AST alignment); (ii) they
+are pipelines or services, not embeddable libraries with durable
+incremental indexes.
+\emph{Gap: hierarchical summarization is established as valuable but
+exists only in LLM-in-the-loop, pipeline-form systems; a deterministic,
+zero-inference-cost, embeddable realization is undocumented.}
+
+\subsection{Thread 5: repository-level context and coding agents}
+RepoCoder \cite{zhang2023repocoder} demonstrated iterative
+retrieval--generation for repository-level completion; SWE-bench
+\cite{jimenez2024swebench} and SWE-agent \cite{yang2024sweagent} measure
+agents that navigate repositories with shell-style interfaces. Aider's
+repository map \cite{gauthier2023repomap} extracts tree-sitter signatures
+and ranks them by reference-graph centrality --- structural context, but
+flat and recomputed per session.
+\emph{Gap: agents navigate repositories with tools designed for humans
+(shells, editors); no persisted, hierarchical, machine-oriented context
+structure exists as a library.}
+
+\subsection{Thread 6: embeddable retrieval engines}
+The 2026 crates.io ecosystem contains three adjacent Rust engines.
+\texttt{semtree} assembles tree-sitter chunking, fastembed neural
+embeddings, and usearch HNSW storage behind one crate;
+\texttt{ripvec-core} pairs a static Model2Vec bi-encoder with BM25,
+PageRank, and a cross-encoder reranker across 19 grammars but holds no
+on-disk index --- every session re-indexes in memory;
+\texttt{soma-search-core} embeds locally with a candle-run transformer
+behind a mandatory first-use model download.
+All three are credible neural-local designs; none offers zero-download
+operation, and none models the repository's hierarchy.
+\emph{Gap: the offline-first, structure-first, persistently indexed design
+point is unoccupied.}
+
+\subsection{Gap-to-hypothesis mapping}
+\begin{center}
+\small
+\begin{tabular}{>{\raggedright\arraybackslash}p{6.2cm}>{\raggedright\arraybackslash}p{7.2cm}}
+\toprule
+\textbf{Gap from the literature} & \textbf{Hypothesis that addresses it} \\
+\midrule
+Corpora are edited continuously; freshness unaddressed & H4: incremental indexing proportional to change size \\
+Chunking correctness criteria absent & H1: no-byte-loss definition-aligned chunking \\
+Representation focus ignores identifier rarity & H2: IDF-weighted hybrid scoring \\
+Hierarchical summarization exists only LLM-in-the-loop, pipeline-form & H3: deterministic parent rollups at zero marginal cost, attached to hits \\
+Neural engines assume downloads/networks & H5 + MH: exact search adequate at codebase scale; offline as a design point \\
+ANN assumed necessary; fidelity unmeasured & H6: approximate mirror preserves golden ranking \\
+Grammar cost uncontrolled in multi-language tools & H7: feature-gated grammars control footprint \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{System Design}
+\label{sec:design}
+
+\begin{figure}[H]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  node distance=4mm and 8mm,
+  box/.style={draw, rounded corners=1mm, align=center, inner sep=4pt, font=\small},
+  arr/.style={-{Stealth[length=2.5mm]}, thick}
+]
+\node[box] (files) {source files\\(16 languages)};
+\node[box, right=of files] (parse) {tree-sitter\\parsing};
+\node[box, right=of parse, yshift=8mm] (chunks) {definition-aligned\\chunks (no byte loss)};
+\node[box, right=of parse, yshift=-8mm] (tree) {outline tree\\parent rollups};
+\node[box, right=of chunks] (embed) {embedding provider\\local $\vert$ OpenAI-compatible};
+\node[box, right=of embed, yshift=-8mm] (store) {SQLite: files, chunks,\\vectors, outlines, meta};
+\node[box, below=10mm of store] (search) {hybrid search: cosine + IDF lexical\\+ symbol bonus, diversity cap};
+\node[box, left=of search] (hits) {hits with\\rollup context};
+\draw[arr] (files) -- (parse);
+\draw[arr] (parse) -- (chunks);
+\draw[arr] (parse) -- (tree);
+\draw[arr] (chunks) -- (embed);
+\draw[arr] (embed) -- (store);
+\draw[arr] (tree) -- (store);
+\draw[arr] (store) -- (search);
+\draw[arr] (search) -- (hits);
+\end{tikzpicture}}%
+\caption{Indexing and retrieval pipeline. One tree-sitter parse per file
+feeds both retrieval artifacts: flat definition-aligned chunks and a
+hierarchical outline tree whose parents store structural rollups of their
+children.}
+\label{fig:pipeline}
+\end{figure}
+
+\subsection{Definition-aligned chunking under a no-byte-loss invariant}
+Files are parsed with tree-sitter; top-level definition nodes (functions,
+classes, traits, impls, modules, per-language kinds) become chunk
+candidates. Three rules make the chunker a correctness component rather
+than a heuristic:
+
+\begin{enumerate}
+  \item \emph{Attachment.} Doc comments and decorators extend the span of
+  the definition they document; the file preamble (imports, module docs)
+  is prepended to every chunk up to a size budget, so each chunk is
+  self-contained.
+  \item \emph{Decomposition.} Definitions larger than the budget are
+  decomposed along nested-definition boundaries: methods of a class or
+  impl become chunks that inherit the parent header \texttt{impl\ Engine\ \{} as context. Oversized leaf definitions split along statement
+  boundaries, never mid-line.
+  \item \emph{Coverage.} Any byte span not inside a definition ---
+  top-level statements, scattered constants, trailing whitespace --- is
+  materialized as an explicit \texttt{block} chunk. Concatenating all
+  chunks of a file covers the file completely; nothing is silently
+  dropped. This invariant is enforced by tests, not asserted in prose.
+\end{enumerate}
+
+\subsection{Hierarchical outlines and parent rollups}
+In parallel with flat chunks, the same parse tree yields a nested symbol
+tree per file. Each node carries a \emph{structural summary}: kind, name,
+signature line, first doc sentence, and size --- deterministic, offline,
+and involving no inference cost. Each parent additionally stores a
+\emph{rollup}: its own summary followed by the summaries of its direct
+children. Reading one level up therefore describes what the next level
+down does. Node identifiers are structural (path + kind + ordinal), so
+they survive line shifts caused by unrelated edits. The tree is queryable
+directly (\texttt{coderag outline}, \texttt{Engine::file\_outline},
+\texttt{parse\_outline}) and, more importantly, transparently attached:
+every search hit carries the rollup of its most relevant enclosing node,
+so a RAG caller receives parent context without a second lookup.
+
+\subsection{Embeddings behind one trait}
+Embedding is isolated behind a single async trait
+(\texttt{EmbeddingProvider::embed}): implementors receive ordered batches
+of strings and return unit vectors in the same order at a declared
+dimensionality. Two providers ship:
+
+\begin{itemize}
+  \item \textbf{local} --- a deterministic hashed bag-of-words embedder
+  over identifier-aware tokens (camelCase/snake\_case splitting with
+  word-part merging). It requires no parameters, no network, and no model
+  download; its vectors are stable forever, which makes the entire test
+  suite hermetic. It is deliberately positioned as a \emph{lexical}
+  baseline: it matches vocabulary, not meaning.
+  \item \textbf{openai} --- a client for any \texttt{/v1/embeddings}
+  endpoint (OpenAI, Ollama, vLLM, LM Studio) with batching, response
+  reordering, and exponential-backoff retries on 429/5xx.
+\end{itemize}
+
+The index records a provider signature (\texttt{provider:model:dimensions})
+and refuses to open a mismatched index, failing fast with a rebuild hint
+rather than silently mixing vector spaces.
+
+\subsection{Single-file storage with transactional migrations}
+The index is one SQLite file: files, chunks, f32 little-endian vector
+blobs, outline nodes, and a meta table. File replacement is transactional
+(chunk and outline replacement commit together), foreign keys cascade
+deletions, and schema evolution is owned by an ordered migration chain in
+which DDL and the format-version update commit in one transaction. Unknown
+future formats fail before any mutation --- an index written by a newer
+binary is never corrupted by an older one. The v1$\to$v2 migration
+(outline tables) is additive: the next index run backfills outlines for
+unchanged files without re-embedding them.
+
+\subsection{Hybrid scoring with corpus-wide IDF}
+The score of a hit is a convex combination in the family validated by
+Bruch et al.\ \cite{bruch2023fusion}, plus a symbol term, with the lexical
+component itself built on inverse document frequency in its BM25
+Robertson--Sp{\"a}rck-Jones form \cite{sparckjones1972idf,robertson2009bm25}:
+
+\begin{equation}
+\text{score} = \min\!\bigl(1,\; (1-w)\cdot\cos(q, c) \;+\; w\cdot L_{\text{idf}}(q, c) \;+\; 0.1\cdot S(q, c)\bigr)
+\label{eq:score}
+\end{equation}
+
+where $w$ is the configured lexical weight (default 0.15), $\cos$ is exact
+cosine similarity, the final score is capped at 1, and $S(q,c)$ is a
+query-normalized exact-symbol bonus: the fraction of query tokens that appear
+in the chunk's own symbol name (zero for symbol-less chunks).
+$L_{\text{idf}}$ is IDF-weighted lexical coverage:
+
+\begin{equation}
+L_{\text{idf}}(q, c) = \frac{\sum_{t \in q \cap c} \mathrm{idf}(t)}{\sum_{t \in q} \mathrm{idf}(t)},
+\qquad
+\mathrm{idf}(t) = \ln\!\Bigl(1 + \frac{N - \mathrm{df}(t) + 0.5}{\mathrm{df}(t) + 0.5}\Bigr)
+\label{eq:idf}
+\end{equation}
+
+Document frequency is always corpus-wide --- computed over all indexed
+chunks regardless of SQL filters or ANN candidate pools --- so filtering
+cannot change the lexical score of a chunk. Query terms are sorted before
+floating-point accumulation, making scores deterministic and parity tests
+bit-exact. IDF is computed at search time: the corpus is tokenized once
+per search in parallel, exact scans reuse already-loaded rows, and
+filtered searches collect document frequency and candidate overlap in a
+single text-only pass.
+
+\subsection{Incremental indexing}
+Every file is blake3-hashed; indexing diffs content hashes against the
+store. Unchanged files cost nothing, changed files re-chunk and re-embed
+only their own spans, deleted files cascade away. Report accounting is
+honest by construction: skipped files (no grammar, oversize) are reported
+in their own category rather than folded into indexed counts.
+
+\subsection{The approximate seam}
+An optional cargo feature (\texttt{ann}) mirrors embeddings into a
+sqlite-vec \cite{garcia2024sqlitevec} \texttt{vec0} virtual table inside
+the same file and the same transactions. Unfiltered queries then run a
+two-stage retrieve--rerank: KNN candidates from the mirror, exact cosine
+recomputation for ranking. Filtered queries always use the SQL scan path,
+which applies predicates before embeddings load. The feature exists for
+corpora past the exact-scan comfort zone; it is off by default.
+
+Terminology matters here. The approximation in this path is candidate
+\emph{restriction}, not approximate distance computation: the mirror's
+KNN step scans all vectors exactly (SIMD) merely to order candidates, so a
+chunk can be lost from the final ranking only by exclusion from the
+candidate pool, never by distance error. Throughout this thesis,
+``approximate mirror'' refers to that pipeline property; no
+HNSW-class approximate index exists in the system
+(Section~\ref{sec:limitations}, item~3).
+
+\section{Experiments}
+\label{sec:experiments}
+
+All experiments run against the production implementation
+(\texttt{coderag} 0.1.x, Rust edition 2021, rustc MSRV 1.85) on an
+Apple-silicon macOS machine. Every experiment is reproducible from the
+repository; commands are collected in Appendix~\ref{app:repro}.
+
+\subsection{Experiment for H1: chunking coverage and decomposition}
+\label{sec:exp-chunking}
+
+\textbf{Method.} The golden retrieval corpus contains real source files in
+all sixteen supported languages (Rust, Python, JavaScript, TypeScript,
+TSX, Go, Java, C, C++, Ruby, C\#, PHP, Kotlin, Zig, Swift, Lua), including
+oversized containers forced to decompose. Unit tests drive the chunker at
+minimal size budgets to force worst-case splitting.
+
+\textbf{Results.}
+\begin{itemize}
+  \item Byte-coverage invariant tests pass for all languages: concatenated
+  chunk spans cover every indexed file completely; files without
+  definitions become single \texttt{block} chunks.
+  \item Oversized containers decompose into nested-definition chunks
+  carrying the parent header; per-language tests verify this for all eight
+  container-heavy languages.
+  \item The corpus expansion exposed a real defect subsequently fixed:
+  C/C++ nested declarator names were resolved to the type token
+  (\texttt{size\_t}) instead of the function name
+  (\texttt{compact\_embedding\_slots}); nested declarator fields are now
+  searched before whole-node fallback. The invariant tests, not code
+  review, surfaced this.
+\end{itemize}
+
+\textbf{Verdict.} H1 supported. External corroboration: cAST
+\cite{cast2025} independently measured retrieval and generation gains from
+AST-aligned chunking (+4.3 Recall@5, +2.67 Pass@1), confirming that the
+property our invariant enforces is causally linked to downstream quality.
+
+\subsection{Experiment for H2: IDF-weighted scoring}
+\label{sec:exp-idf}
+
+\textbf{Method.} A controlled corpus is engineered so that the term
+\texttt{parse} and syntax vocabulary are ubiquitous while
+\texttt{quuxification} appears in exactly one chunk. Queries mixing rare
+and common terms are scored in four configurations: unfiltered exact,
+language-filtered, symbols-only, and path-glob-filtered.
+
+\textbf{Results.}
+\begin{itemize}
+  \item The rare-term chunk ranks strictly first; before IDF weighting,
+  ubiquitous-term chunks tied or won on unweighted coverage.
+  \item Lexical scores are bit-identical across all four filter
+  configurations, proving document frequency is corpus-wide and filter
+  independent.
+  \item Golden benchmark (27 queries across 16 languages, 26 strict top-1
+  path assertions): all pass.
+\end{itemize}
+
+\textbf{Scoring ablation.} The golden corpus itself discriminates the
+channels at symbol granularity (\texttt{bench\_quality}, same machine):
+indexing once and re-scoring the 27 golden queries under three
+configurations of the lexical weight $w$ --- the search-time knob, with
+stored embeddings unchanged. Because the offline provider is a
+\emph{uniformly weighted} hashed bag of tokens, the vector-only arm
+($w = 0$) is exactly lexical matching without IDF, so the contrast
+isolates the IDF channel's contribution:
+
+\begin{center}
+\small
+\begin{tabular}{lccc}
+\toprule
+\textbf{scoring arm} & \textbf{symbol hits@1} & \textbf{symbol hits@3} & \textbf{MRR} \\
+\midrule
+vector-only ($w = 0$)   & 18/19 & 18/19 & 0.947 \\
+hybrid ($w = 0.15$, default) & 18/19 & \textbf{19/19} & \textbf{0.965} \\
+lexical-only ($w = 1$)  & 17/19 & 19/19 & 0.939 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Path-level measurement ceilings out (27/27 for every arm) --- the corpus
+vocabulary is deliberately distinctive --- so symbol granularity is the
+discriminating measurement. The hybrid arm matches or exceeds both
+single-channel arms on every metric and is strictly best on hits@3 and
+MRR: neither channel alone explains the production configuration's
+ranking quality.
+
+\textbf{Verdict.} H2 supported, including the stronger invariance form,
+now corroborated by the ablation above.
+The experiment also validates the fusion-family choice: convex combination
+weights are fixed constants here, consistent with the sample-efficiency
+finding of Bruch et al.\ \cite{bruch2023fusion} that convex-combination
+fusion needs little tuning.
+
+\subsection{Experiment for H3: rollup cost and mechanism}
+\label{sec:exp-rollups}
+
+\textbf{Method.} Outline tests verify (i) parent rollups contain
+direct-child summaries, (ii) nested functions nest, (iii) node ids survive
+line shifts, (iv) storage round-trips, (v) v1-format indexes backfill
+outlines without re-embedding, and (vi) search hits are hydrated with
+rollup context end-to-end.
+
+\textbf{Results.} All six properties hold. The v1$\to$v2 migration test
+drops the outline table from a live index, reopens it, and verifies that
+unchanged files regain outlines with zero embedding calls. Rollup
+generation is deterministic string construction --- measured cost is part
+of the per-file parse, no model involvement of any kind.
+
+\textbf{Context economy.} To quantify the context savings rollups provide, we
+measured the index of this thesis's own repository (dogfood corpus,
+December 2026): across 60 parent outline nodes, rollup text totals
+52{,}826 bytes against 391{,}270 bytes of the source spans those parents
+describe --- an aggregate compression of 86.5\% (median per-node ratio
+0.21; file-level nodes median 0.15). In other words, the parent context
+attached to a hit costs roughly one-seventh the bytes of reading the
+parent scope itself, and unlike the LLM-written condensation of Meta-RAG
+\cite{tawosi2025metarag} (79.8\% average at generation cost), this
+compression is deterministic, reproducible, and carries no inference cost.
+External evidence that such hierarchical context carries retrieval value
+comes from HCGS \cite{sounthiraraj2025hcgs}, whose LLM-written analogue
+improved top-1 retrieval precision by up to 82\% relative on large
+codebases --- the downstream value question for CodeRAG's structural
+variant remains H8.
+
+\textbf{Verdict.} H3 supported as stated (cost, mechanism, and context
+economy). Whether rollup context \emph{improves downstream generation} is
+deliberately not claimed here; it is H8 in Section~\ref{sec:limitations}.
+
+\subsection{Experiment for H4: incremental indexing}
+\label{sec:exp-incremental}
+
+\textbf{Method.} Integration tests index a fixture project, then re-index
+after (a) no change, (b) editing one file, (c) deleting one file, asserting
+the report counters.
+
+\textbf{Results.} A no-op run reports all files unchanged and performs no
+embedding calls; a single-file edit re-embeds exactly that file; deletions
+cascade (chunks, vectors, outlines removed). On this repository itself
+(${\sim}20$ Rust sources), a warm no-op \texttt{coderag index} completes
+in well under a second.
+
+\textbf{Verdict.} H4 supported.
+
+\subsection{Experiment for H5: exact-search latency at codebase scale}
+\label{sec:exp-latency}
+
+\textbf{Method.} A dependency-free harness indexes a pinned synthetic
+corpus (180 files, 1{,}080 chunks) and measures end-to-end median search
+latency for rare-term, common-term, and filtered queries, plus diagnostics
+for record loading, lexical scanning, and document-frequency collection.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lrrr}
+\toprule
+\textbf{Measurement} & \textbf{Before opt.} & \textbf{After opt.} & \textbf{Reproduced} \\
+\textbf{(pinned corpus, 1{,}080 chunks)} & \textbf{(2026-12-10)} & \textbf{(2026-12-10)} & \textbf{(2026-12-14)} \\
+\midrule
+exact scan, rare-term query             & 12.398\,ms avg & 4.698\,ms & 8.936\,ms \\
+exact scan, common-term query           & 16.344\,ms avg & 5.209\,ms & 7.687\,ms \\
+filtered, rare-term query               & 14.190\,ms avg & 5.054\,ms & 7.710\,ms \\
+\midrule
+\multicolumn{4}{l}{\emph{Diagnostics (same-session pairs):}} \\
+SQLite record loading                  & & 0.716\,ms & 0.787\,ms \\
+lexical row scan                       & & 0.294\,ms & 0.314\,ms \\
+serial document-frequency pass (pre-fix) & & 6.592\,ms & 8.360\,ms \\
+pinned-corpus indexing (180 files)     & & --- & 373.219\,ms \\
+\bottomrule
+\end{tabular}
+\caption{Search latency on the pinned corpus. Before-optimization values
+are first-harness \emph{averages} (the only statistic that harness
+revision printed); optimized and reproduced values are \emph{medians}.
+The bottleneck was not
+storage (${\approx}0.7$\,ms) but serial corpus tokenization for document
+frequency; parallelizing it and reusing per-chunk query-overlap sets
+removed the dominant cost without any index schema change or cache. The
+reproduction column re-ran the identical harness four days later on the
+same machine: absolute values shift with machine state, while the
+single-digit-millisecond conclusion and the diagnosis ratios are stable.}
+\label{tab:latency}
+\end{table}
+
+\textbf{Results.} Median hybrid search latency is single-digit
+milliseconds on $10^3$ chunks in both measurement sessions
+(Table~\ref{tab:latency}).
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{rrrrl}
+\toprule
+\textbf{chunks} & \textbf{indexing} & \textbf{search median} & \textbf{per 1k chunks} & \textbf{latency ratio} \\
+\midrule
+540   & 78.3\,ms    & 2.179\,ms  & 4.04\,ms & --- \\
+1{,}080 & 144.0\,ms  & 4.450\,ms  & 4.12\,ms & 2.04$\times$ \\
+2{,}160 & 322.4\,ms  & 9.452\,ms  & 4.38\,ms & 2.12$\times$ \\
+4{,}320 & 678.6\,ms  & 19.669\,ms & 4.55\,ms & 2.08$\times$ \\
+8{,}640 & 1{,}833.1\,ms & 41.112\,ms & 4.76\,ms & 2.09$\times$ \\
+\bottomrule
+\end{tabular}
+\caption{Measured scaling on geometrically doubling synthetic corpora
+(\texttt{bench\_scaling}, 2026-12-14, same machine as
+Table~\ref{tab:latency}). The latency ratio per corpus doubling stays in
+$2.04$--$2.12\times$ --- linearity is measured, not asserted --- while
+the per-1k-chunk cost drifts only mildly upward (4.04$\to$4.76\,ms) as
+the working set outgrows caches. Exact search remains interactive
+(${\sim}41$\,ms) at $8.6{\times}10^3$ chunks; linear extrapolation
+places $10^5$ chunks at roughly half a second per cold query, the honest
+boundary of the exact design --- beyond that the mirror seam exists.}
+\label{tab:scaling}
+\end{table}
+
+The optimization itself is evidence for the
+master hypothesis: the winning fix was \emph{not} a bigger index or a new
+dependency but removing redundant re-tokenization, a structure-respecting
+change that preserves exactness and determinism.
+
+\textbf{Verdict.} H5 supported in the measured range, with linear scaling
+now \emph{measured} across a 16$\times$ size range
+(Table~\ref{tab:scaling}) rather than extrapolated.
+
+\subsection{Experiment for H6: approximate-mirror fidelity}
+\label{sec:exp-ann}
+
+\textbf{Method.} The golden benchmark runs twice per CI invocation ---
+exact scan and ANN mirror --- with results compared bit-for-bit. A
+synthetic 1{,}200-chunk corpus measures recall divergence of the two-stage
+pipeline at a 500-candidate pool.
+
+\textbf{Results.} Bit-exact parity on all golden queries. Synthetic
+corpus: recall@10 = 0.94, top-1 agreement = 0.85 versus the exact scan ---
+the documented cost of two-stage retrieval, with \texttt{--no-ann} as the
+exact escape hatch. The parity harness caught one real defect during
+development: randomized hash-set iteration order caused one-bit
+floating-point differences between paths, fixed by sorting query terms
+before accumulation. Deterministic scoring is now part of the contract.
+
+\textbf{Verdict.} H6 supported.
+
+\subsection{Experiment for H7: grammar-controlled footprint}
+\label{sec:exp-footprint}
+
+\textbf{Method.} Thin-LTO stripped release builds in a fresh temporary
+target directory: (i) rust-only (\texttt{--no-default-features
+--features lang-rust}), cold; (ii) all sixteen grammars, incremental in
+the same target. Binary sizes measured on disk; \texttt{cargo tree}
+inspection verifies linkage.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{lrrr}
+\toprule
+\textbf{Build} & \textbf{Wall time} & \textbf{Binary size} & \textbf{Grammars linked} \\
+\midrule
+rust-only (cold)          & 302.60\,s            & 9.57\,MiB  & 1 (verified) \\
+all-language (incremental) & +132.94\,s (+44\,\%) & 35.67\,MiB & 16 \\
+\midrule
+marginal cost of 15 grammars & +132.94\,s & +26.10\,MiB (3.73$\times$) & \\
+\bottomrule
+\end{tabular}
+\caption{Feature-gating measurements. Grammars dominate both binary size
+and compile time; the per-language cargo features give downstream builds
+exact control over that cost.}
+\label{tab:footprint}
+\end{table}
+
+\textbf{Results.} Table~\ref{tab:footprint}. A manifest-level regression
+test parses both crate manifests and verifies every library
+\texttt{lang-*} feature is forwarded by the CLI and present in its default
+set --- drift fails the build, so the control mechanism cannot silently
+rot.
+
+\textbf{Verdict.} H7 supported. The measurement also produced an action
+item: per-grammar cost breakdown and a documented default-language policy
+are future work (Section~\ref{sec:limitations}).
+
+\subsection{Cross-cutting experiment: chunking-strategy ablation}
+\label{sec:exp-chunk-ablation}
+
+The master hypothesis makes its strongest claim about chunk boundaries,
+so the most direct test holds \emph{everything else} constant and varies
+only alignment. The \texttt{lines} chunking strategy --- implemented as
+an evaluation baseline behind \texttt{index.chunker} --- reproduces what
+most retrieval demos do: fixed windows of whole lines packed under the
+same byte budget, with no syntax awareness, no symbols, and no inherited
+context. The golden corpus is indexed under both strategies with the
+same embedder and scoring, and the same 27 queries are evaluated
+(\texttt{bench\_chunking}, same machine):
+
+\begin{center}
+\small
+\begin{tabular}{lcccl}
+\toprule
+\textbf{chunking} & \textbf{path hits@1} & \textbf{def-MRR} & \textbf{def hits@1} & \textbf{bytes per correct hit} \\
+\midrule
+syntax (production) & 27/27 & 0.965 & 18/19 & 417 \\
+lines (naive)       & 27/27 & 1.000 & 19/19 & 616 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{The recall result is negative, and it is reported as such.} On
+this benchmark --- distinctive vocabulary, small files --- naive windows
+match syntax-aligned chunking at path granularity and slightly exceed it
+on definition localization, because large windows simply contain more
+vocabulary. This does not falsify the master hypothesis so much as
+sharpen it: the benchmark measures \emph{whether} the answer is found,
+not \emph{what the consumer pays for it}. On that axis the strategies
+diverge materially: syntax-aligned chunking delivers the correct
+definition in 417~bytes of context where naive windows cost 616 --- a
+32\% context-price reduction for equivalent recall. And three
+capabilities of the production system do not exist at all without
+alignment: symbol metadata (the symbol-bonus channel), parent rollups
+(the outline tree is syntax-derived), and no-byte-loss decomposition of
+oversized definitions. Structure fidelity is therefore best stated as a
+claim about \emph{precision and capability at constant recall}, not
+about recall itself --- Section~\ref{sec:discussion} develops this, and
+a benchmark adversarially designed to split definitions across window
+boundaries is future work.
+
+\section{Discussion}
+\label{sec:discussion}
+
+\paragraph{Structure fidelity as a design axis.}
+The seven supported hypotheses share a pattern: each is a case where
+respecting the corpus's structure --- syntactic (H1, H3), statistical
+(H2), temporal (H4), numeric (H5, H6), or build-time (H7) --- either
+preserved correctness that a structure-ignoring design loses, or removed
+cost that a structure-ignoring design pays. The master hypothesis is best
+read as an inversion of the usual RAG design order: instead of treating
+the embedder as the system and everything else as plumbing, CodeRAG treats
+the embedder as a replaceable component and structure as the system.
+The chunking ablation (Section~\ref{sec:exp-chunk-ablation}) disciplines
+this reading with an honest negative result: on distinctive-vocabulary
+corpora, structure-ignoring windows match structure-aligned recall ---
+what they cannot match is the context price of the answer (32\% cheaper)
+or the capabilities built on alignment (symbols, rollups, coverage
+contracts). Structure fidelity, evidenced end-to-end, is a precision and
+capability axis rather than a recall axis.
+Notably, the local hashed embedder --- the weakest plausible neural
+substitute --- is sufficient for strict-pass golden retrieval across
+sixteen languages, which suggests structural signal carries much of what
+identifier-heavy code queries need; neural embeddings then widen the
+semantic aperture for natural-language queries. This is consistent with
+the contrastive-embedding results of Neelakantan et al.\
+\cite{neelakantan2022embeddings} being necessary for semantic but not for
+identifier retrieval.
+
+\paragraph{Position in a converging frontier.}
+The novelty audit of this thesis originally asserted hierarchical parent
+summaries as unprecedented; the literature search that followed falsified
+that assertion --- and the correction strengthens rather than weakens the
+impact case. Three independent 2024--2025 lines of work converged on
+hierarchical repository context as a key retrieval asset: semantic-graph
+expansion (RepoHyper \cite{phan2024repohyper}), bottom-up child-aware
+summarization (HCGS \cite{sounthiraraj2025hcgs}), and recursive
+file/class/function condensation (Meta-RAG \cite{tawosi2025metarag}),
+with externally measured gains of up to 82\% relative top-1 retrieval
+improvement and state-of-the-art bug localization. That convergence
+establishes \emph{demand} for hierarchical context; what none of these
+systems provides is the \emph{supply form} coding agents actually consume:
+all are LLM-in-the-loop pipelines whose per-change generation cost scales
+with the corpus, whose output is nondeterministic across models and runs,
+and none ships as an embeddable library with a durable incremental index.
+SWE-agent \cite{yang2024sweagent} argues agents perform best with
+machine-oriented interfaces designed for them; CodeRAG's contribution is
+to supply the hierarchical-context asset in exactly that form ---
+deterministic, offline, embedded, and persistent. The measured context
+economy (Section~\ref{sec:exp-rollups}: one-seventh the span bytes at zero
+inference cost) is what makes the design point economically distinct, not
+merely architecturally different.
+
+\paragraph{Determinism as a retrieval property.}
+Two of the most instructive defects found by the harness were
+\emph{nondeterminism bugs}: one-bit floating divergence from hash-set
+iteration order, and ANN/exact divergence from two-stage retrieval. A
+retrieval layer embedded in an agent is part of the agent's epistemic
+loop; if the same query can return different results on identical state,
+the agent's behavior is no longer auditable. CodeRAG therefore treats
+deterministic scoring as a contract (sorted accumulation, corpus-wide
+document frequency independent of filters) rather than an implementation
+detail.
+
+\paragraph{Comparison with adjacent systems.}
+Against the three nearest crates.io engines, the measurements here are
+architectural rather than comparative --- we do not benchmark against
+\texttt{semtree}, \texttt{ripvec}, or \texttt{soma-search-core}, and
+claims about them in Section~\ref{sec:related} are limited to documented
+design properties (model downloads, persistence). The honest competitive
+statement is qualitative: CodeRAG occupies a disjoint design point
+(zero-download offline default, durable single-file index, hierarchical
+rollups), and a controlled multi-system retrieval-quality benchmark is the
+most valuable missing experiment.
+
+\section{Limitations and Future Work}
+\label{sec:limitations}
+
+\begin{enumerate}
+  \item \textbf{H8 (proposed): rollup context improves downstream
+  generation.} The mechanism is proven; the value is not. \emph{Plan:}
+  paired RAG evaluation --- answer repository questions with and without
+  rollup context in the prompt, fixed embedder and model, measure answer
+  quality on a graded rubric.
+  \item \textbf{No neural local provider.} The offline default is lexical.
+  A fastembed/candle provider behind the existing trait would make
+  ``offline'' mean \emph{neural} offline at the cost of a model download;
+  the trait seam already exists.
+  \item \textbf{Exact-scan ceiling.} Scaling past ${\sim}10^5$ chunks
+  makes brute-force cosine a liability on every current path --- even the
+  mirror's candidate generation scans all vectors exactly, so retrieval
+  cost stays linear in corpus size. True approximate indexing
+  (HNSW-class \cite{malkov2016hnsw}), which would make candidate
+  generation sublinear, is unimplemented future work behind the same
+  store seam.
+  \item \textbf{Per-grammar cost unaudited.} Table~\ref{tab:footprint}
+  aggregates fifteen grammars; individual cost and a principled default
+  policy are open.
+  \item \textbf{No comparative benchmark} against adjacent engines
+  (Section~\ref{sec:discussion}) --- the largest missing evidence.
+  \item \textbf{Recall parity with naive chunking}
+  (Section~\ref{sec:exp-chunk-ablation}): the golden corpus cannot
+  discriminate recall between chunking strategies because its vocabulary
+  is distinctive and its files small. A benchmark adversarially designed
+  to split definitions across window boundaries --- large files, shared
+  vocabulary, queries targeting split points --- is needed to test
+  whether recall parity survives harder conditions.
+  \item \textbf{Outline summaries are structural}, not semantic: they
+  expose signature-level truth and deliberately do not infer intent.
+  LLM-written summaries are a designed-for but unimplemented provider
+  seam.
+  \item \textbf{Evaluation provenance.} Latency and footprint numbers are
+  single-machine measurements; corpus sizes are pinned but synthetic.
+  Same-machine session variance is visible in Table~\ref{tab:latency};
+  cross-machine variance remains unmeasured.
+\end{enumerate}
+
+\section{Conclusion}
+
+\noindent\begin{minipage}{\textwidth}
+This thesis presented CodeRAG, an embeddable, offline-first retrieval
+engine for coding agents, and evaluated it under a single master
+hypothesis: retrieval quality for code is governed by structure fidelity.
+All seven derived hypotheses were supported by experiments against the
+production implementation --- chunk coverage without byte loss across
+sixteen languages, IDF-weighted hybrid scoring with corpus-wide invariance,
+zero-cost hierarchical rollups, change-proportional incremental indexing,
+single-digit-millisecond exact search at $10^3$-chunk scale, bit-exact
+approximate-mirror parity, and a 3.73$\times$ grammar-controlled footprint
+range. Positioned against the concurrent literature, CodeRAG supplies in
+deterministic, embeddable, persistent form the hierarchical-context asset
+that independent LLM-pipeline systems have shown to carry measurable
+retrieval value --- at one-seventh the context bytes and zero inference
+cost. The strongest honest limitation is equally clear: the value of
+hierarchical rollups is externally evidenced for LLM-written summaries
+but not yet measured for CodeRAG's structural variant as a downstream
+generation win, and no comparative benchmark against adjacent engines yet
+exists. Both are specified as falsifiable future work rather than left
+implicit. CodeRAG is open source (Apache-2.0) and published on crates.io;
+the repository reproduces every number in this thesis.
+\end{minipage}
+
+\appendix
+
+\section{Reproduction}
+\label{app:repro}
+
+All commands run from the repository root. The full test gate:
+
+\begin{lstlisting}
+cargo test --workspace        # unit + integration + golden benchmark
+cargo test -p coderag --features ann   # ANN parity (bit-exact) + recall
+cargo clippy --workspace --all-targets -- -D warnings
+\end{lstlisting}
+
+Experiment-specific entry points:
+
+\begin{lstlisting}
+# H5: pinned-corpus latency benchmark (Table 1)
+cargo run --release -p coderag --example bench_search
+
+# H7: slim build verification
+cargo install --path crates/coderag-cli \
+  --no-default-features --features lang-rust
+cargo tree -p coderag-cli --no-default-features --features lang-rust
+
+# H2/H6: golden retrieval benchmark (16 languages, 27 queries)
+cargo test -p coderag --test retrieval_fixtures
+
+# H3: rollup context economy (Section 6.3: 86.5% aggregate compression)
+cargo run -p coderag-cli -- index   # build the dogfood index first
+python3 thesis/measure_rollup_economy.py
+
+# H5: measured linear scaling across 540..8,640 chunks (Table 3)
+cargo run --release -p coderag --example bench_scaling
+
+# H2: scoring ablation — vector-only vs hybrid vs lexical-only
+cargo run --release -p coderag --example bench_quality
+
+# MH: chunking-strategy ablation — syntax vs naive line windows
+cargo run --release -p coderag --example bench_chunking
+
+# dogfood: index this repository and query it
+cargo run -p coderag-cli -- index
+cargo run -p coderag-cli -- search "inverse document frequency"
+cargo run -p coderag-cli -- outline crates/coderag/src/engine.rs
+\end{lstlisting}
+
+Measured-coverage summary at the time of writing: 90.93\% total lines
+(\texttt{cargo llvm-cov --workspace}), 98.70\% on the grammar registry,
+95.69\% on the chunker, 89.49\% on the engine. The test suite is hermetic:
+temp-dir fixtures, offline provider, loopback-only HTTP in provider tests;
+no API key or network access is required for any experiment in this
+thesis.
+
+\bibliographystyle{plainnat}
+{\footnotesize\bibliography{references}}
+
+\end{document}

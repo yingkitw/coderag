@@ -22,3 +22,13 @@ MEMORY.md
 *.swp
 *.swo
 .DS_Store
+
+# Thesis LaTeX build artifacts (sources, PDF, and measurement script stay tracked)
+thesis/*.aux
+thesis/*.bbl
+thesis/*.blg
+thesis/*.lof
+thesis/*.log
+thesis/*.lot
+thesis/*.out
+thesis/*.toc

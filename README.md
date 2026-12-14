@@ -115,6 +115,7 @@ min_chunk_chars = 24
 preamble_chars = 512
 max_file_bytes = 1500000
 skip_dirs = ["target", "node_modules", "dist", "build", ...]
+chunker = "syntax"          # or "lines": naive fixed-window baseline (evaluation only)
 
 [search]
 top_k = 8
@@ -201,8 +202,11 @@ The all-language default binary measures 35.7 MiB; a Rust-only build is
 cargo test --workspace        # unit + integration (offline, temp dirs)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
-cargo run --release -p coderag --example bench_search  # search-latency signal
-cargo run -p coderag-cli -- search "chunker"           # dogfood
+cargo run --release -p coderag --example bench_search     # search-latency signal
+cargo run --release -p coderag --example bench_scaling    # measured linear scaling, 540..8640 chunks
+cargo run --release -p coderag --example bench_quality    # scoring ablation: vector/lexical/hybrid
+cargo run --release -p coderag --example bench_chunking   # chunking A/B: syntax vs naive line windows
+cargo run -p coderag-cli -- search "chunker"              # dogfood
 ```
 
 ## License

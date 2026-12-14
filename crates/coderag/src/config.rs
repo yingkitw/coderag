@@ -115,6 +115,9 @@ pub struct IndexConfig {
     /// Directory names that are never indexed, in addition to `.git` and
     /// `.coderag` (which are always skipped).
     pub skip_dirs: Vec<String>,
+    /// Chunking strategy. `syntax` (default) is definition-aligned;
+    /// `lines` is a naive fixed-window baseline for evaluation.
+    pub chunker: crate::chunking::ChunkStrategy,
 }
 
 impl Default for IndexConfig {
@@ -123,6 +126,7 @@ impl Default for IndexConfig {
             max_chunk_chars: 1600,
             min_chunk_chars: 24,
             preamble_chars: 512,
+            chunker: crate::chunking::ChunkStrategy::default(),
             max_file_bytes: 1_500_000,
             skip_dirs: [
                 "target",
