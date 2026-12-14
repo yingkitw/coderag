@@ -90,9 +90,8 @@ a measurable design axis for code-retrieval systems. CodeRAG is published as
 open source (Apache-2.0) on crates.io.
 \end{abstract}
 
+\newpage
 \tableofcontents
-\listoffigures
-\listoftables
 \newpage
 
 \section{Introduction}
@@ -195,6 +194,110 @@ This thesis makes the following contributions:
   lexical baseline rather than a neural substitute --- is undocumented in
   the code-retrieval literature we surveyed.
 \end{itemize}
+
+\section{Related Work}
+\label{sec:related}
+
+\subsection{Thread 1: dense retrieval and RAG foundations}
+The line from DPR \cite{karpukhin2020dpr} through RAG
+\cite{lewis2020rag} established retrieval as a first-class model input,
+but both assume a corpus of natural-language passages, an indexed form
+that never changes during evaluation, and network-class infrastructure.
+\emph{Gap: nothing in this lineage addresses corpora that are edited
+continuously, must be indexed incrementally, or must be searched offline.}
+
+\subsection{Thread 2: neural code representations}
+CodeSearchNet \cite{husain2019codesearchnet}, CodeBERT
+\cite{feng2020codebert}, and contrastive text/code embeddings
+\cite{neelakantan2022embeddings} measure representation quality against
+fixed benchmarks of function-granularity units --- implicitly assuming the
+chunking question is already answered, and answered as ``whole functions''.
+\emph{Gap: chunking is treated as preprocessing, not as a design decision
+with correctness criteria; oversized definitions, nested structure, and
+corpus coverage are out of scope.}
+
+\subsection{Thread 3: chunking as a first-class decision}
+cAST \cite{cast2025} is the closest prior work and the most important
+external validation of CodeRAG's premise: recursive AST-aligned chunking
+with sibling merging improved Recall@5 by 4.3 points on RepoEval retrieval
+and Pass@1 by 2.67 points on SWE-bench generation, using language-invariant
+rules. CodeRAG differs in three ways: (i) chunks carry the file preamble
+and parent headers as inherited context; (ii) coverage is a tested
+invariant rather than a design goal --- leftover bytes become explicit
+chunks; (iii) chunking is one component of a persistent system (index,
+scoring, outlines) rather than a standalone algorithm.
+\emph{Gap remaining: no published chunker states or tests a byte-coverage
+contract.}
+
+\subsection{Thread 4: hierarchical repository summarization}
+The most direct prior art for parent summaries emerged in 2024--2025, and
+it validates the hierarchical premise while occupying a different design
+point. RepoHyper \cite{phan2024repohyper} constructs a repo-level semantic
+graph over function and class units and retrieves by expansion over it;
+RLCoder \cite{wang2024rlcoder} trains a retriever by reinforcement for
+repository-level completion. Closest to CodeRAG's rollups, HCGS
+\cite{sounthiraraj2025hcgs} generates hierarchical summaries bottom-up in
+which \emph{parent summaries incorporate their children's summaries} ---
+reporting up to 82\% relative improvement in top-1 retrieval precision on
+large codebases --- and Meta-RAG \cite{tawosi2025metarag} condenses
+codebases by an average of 79.8\% into recursive file/class/function
+summaries, achieving state-of-the-art file-level bug localization (84.67\%
+on SWE-bench Lite). Both systems establish that hierarchical,
+child-aware summarization carries measurable retrieval value. They also
+share two properties that define the open design point: (i) summaries are
+\emph{LLM-written}, so generation cost is paid on every corpus change,
+output is nondeterministic across models and runs, and summary--structure
+misalignment itself requires validation-and-repair passes (Meta-RAG
+re-orders or updates summaries that fail AST alignment); (ii) they
+are pipelines or services, not embeddable libraries with durable
+incremental indexes.
+\emph{Gap: hierarchical summarization is established as valuable but
+exists only in LLM-in-the-loop, pipeline-form systems; a deterministic,
+zero-inference-cost, embeddable realization is undocumented.}
+
+\subsection{Thread 5: repository-level context and coding agents}
+RepoCoder \cite{zhang2023repocoder} demonstrated iterative
+retrieval--generation for repository-level completion; SWE-bench
+\cite{jimenez2024swebench} and SWE-agent \cite{yang2024sweagent} measure
+agents that navigate repositories with shell-style interfaces. Aider's
+repository map \cite{gauthier2023repomap} extracts tree-sitter signatures
+and ranks them by reference-graph centrality --- structural context, but
+flat and recomputed per session.
+\emph{Gap: agents navigate repositories with tools designed for humans
+(shells, editors); no persisted, hierarchical, machine-oriented context
+structure exists as a library.}
+
+\subsection{Thread 6: embeddable retrieval engines}
+The 2026 crates.io ecosystem contains three adjacent Rust engines.
+\texttt{semtree} assembles tree-sitter chunking, fastembed neural
+embeddings, and usearch HNSW storage behind one crate;
+\texttt{ripvec-core} pairs a static Model2Vec bi-encoder with BM25,
+PageRank, and a cross-encoder reranker across 19 grammars but holds no
+on-disk index --- every session re-indexes in memory;
+\texttt{soma-search-core} embeds locally with a candle-run transformer
+behind a mandatory first-use model download.
+All three are credible neural-local designs; none offers zero-download
+operation, and none models the repository's hierarchy.
+\emph{Gap: the offline-first, structure-first, persistently indexed design
+point is unoccupied.}
+
+\subsection{Gap-to-hypothesis mapping}
+\begin{center}
+\small
+\begin{tabular}{>{\raggedright\arraybackslash}p{6.2cm}>{\raggedright\arraybackslash}p{7.2cm}}
+\toprule
+\textbf{Gap from the literature} & \textbf{Hypothesis that addresses it} \\
+\midrule
+Corpora are edited continuously; freshness unaddressed & H4: incremental indexing proportional to change size \\
+Chunking correctness criteria absent & H1: no-byte-loss definition-aligned chunking \\
+Representation focus ignores identifier rarity & H2: IDF-weighted hybrid scoring \\
+Hierarchical summarization exists only LLM-in-the-loop, pipeline-form & H3: deterministic parent rollups at zero marginal cost, attached to hits \\
+Neural engines assume downloads/networks & H5 + MH: exact search adequate at codebase scale; offline as a design point \\
+ANN assumed necessary; fidelity unmeasured & H6: approximate mirror preserves golden ranking \\
+Grammar cost uncontrolled in multi-language tools & H7: feature-gated grammars control footprint \\
+\bottomrule
+\end{tabular}
+\end{center}
 
 \section{Hypotheses}
 \label{sec:hyp}
@@ -351,110 +454,6 @@ domains; Bruch et al.\ \cite{bruch2023fusion} show that a convex
 combination of normalized scores is sample-efficient and outperforms
 reciprocal rank fusion. CodeRAG's scorer is a convex combination in this
 family, extended with an exact-symbol bonus and a per-file diversity cap.
-
-\section{Related Work}
-\label{sec:related}
-
-\subsection{Thread 1: dense retrieval and RAG foundations}
-The line from DPR \cite{karpukhin2020dpr} through RAG
-\cite{lewis2020rag} established retrieval as a first-class model input,
-but both assume a corpus of natural-language passages, an indexed form
-that never changes during evaluation, and network-class infrastructure.
-\emph{Gap: nothing in this lineage addresses corpora that are edited
-continuously, must be indexed incrementally, or must be searched offline.}
-
-\subsection{Thread 2: neural code representations}
-CodeSearchNet \cite{husain2019codesearchnet}, CodeBERT
-\cite{feng2020codebert}, and contrastive text/code embeddings
-\cite{neelakantan2022embeddings} measure representation quality against
-fixed benchmarks of function-granularity units --- implicitly assuming the
-chunking question is already answered, and answered as ``whole functions''.
-\emph{Gap: chunking is treated as preprocessing, not as a design decision
-with correctness criteria; oversized definitions, nested structure, and
-corpus coverage are out of scope.}
-
-\subsection{Thread 3: chunking as a first-class decision}
-cAST \cite{cast2025} is the closest prior work and the most important
-external validation of CodeRAG's premise: recursive AST-aligned chunking
-with sibling merging improved Recall@5 by 4.3 points on RepoEval retrieval
-and Pass@1 by 2.67 points on SWE-bench generation, using language-invariant
-rules. CodeRAG differs in three ways: (i) chunks carry the file preamble
-and parent headers as inherited context; (ii) coverage is a tested
-invariant rather than a design goal --- leftover bytes become explicit
-chunks; (iii) chunking is one component of a persistent system (index,
-scoring, outlines) rather than a standalone algorithm.
-\emph{Gap remaining: no published chunker states or tests a byte-coverage
-contract.}
-
-\subsection{Thread 4: hierarchical repository summarization}
-The most direct prior art for parent summaries emerged in 2024--2025, and
-it validates the hierarchical premise while occupying a different design
-point. RepoHyper \cite{phan2024repohyper} constructs a repo-level semantic
-graph over function and class units and retrieves by expansion over it;
-RLCoder \cite{wang2024rlcoder} trains a retriever by reinforcement for
-repository-level completion. Closest to CodeRAG's rollups, HCGS
-\cite{sounthiraraj2025hcgs} generates hierarchical summaries bottom-up in
-which \emph{parent summaries incorporate their children's summaries} ---
-reporting up to 82\% relative improvement in top-1 retrieval precision on
-large codebases --- and Meta-RAG \cite{tawosi2025metarag} condenses
-codebases by an average of 79.8\% into recursive file/class/function
-summaries, achieving state-of-the-art file-level bug localization (84.67\%
-on SWE-bench Lite). Both systems establish that hierarchical,
-child-aware summarization carries measurable retrieval value. They also
-share two properties that define the open design point: (i) summaries are
-\emph{LLM-written}, so generation cost is paid on every corpus change,
-output is nondeterministic across models and runs, and summary--structure
-misalignment itself requires validation-and-repair passes (Meta-RAG
-re-orders or updates summaries that fail AST alignment); (ii) they
-are pipelines or services, not embeddable libraries with durable
-incremental indexes.
-\emph{Gap: hierarchical summarization is established as valuable but
-exists only in LLM-in-the-loop, pipeline-form systems; a deterministic,
-zero-inference-cost, embeddable realization is undocumented.}
-
-\subsection{Thread 5: repository-level context and coding agents}
-RepoCoder \cite{zhang2023repocoder} demonstrated iterative
-retrieval--generation for repository-level completion; SWE-bench
-\cite{jimenez2024swebench} and SWE-agent \cite{yang2024sweagent} measure
-agents that navigate repositories with shell-style interfaces. Aider's
-repository map \cite{gauthier2023repomap} extracts tree-sitter signatures
-and ranks them by reference-graph centrality --- structural context, but
-flat and recomputed per session.
-\emph{Gap: agents navigate repositories with tools designed for humans
-(shells, editors); no persisted, hierarchical, machine-oriented context
-structure exists as a library.}
-
-\subsection{Thread 6: embeddable retrieval engines}
-The 2026 crates.io ecosystem contains three adjacent Rust engines.
-\texttt{semtree} assembles tree-sitter chunking, fastembed neural
-embeddings, and usearch HNSW storage behind one crate;
-\texttt{ripvec-core} pairs a static Model2Vec bi-encoder with BM25,
-PageRank, and a cross-encoder reranker across 19 grammars but holds no
-on-disk index --- every session re-indexes in memory;
-\texttt{soma-search-core} embeds locally with a candle-run transformer
-behind a mandatory first-use model download.
-All three are credible neural-local designs; none offers zero-download
-operation, and none models the repository's hierarchy.
-\emph{Gap: the offline-first, structure-first, persistently indexed design
-point is unoccupied.}
-
-\subsection{Gap-to-hypothesis mapping}
-\begin{center}
-\small
-\begin{tabular}{>{\raggedright\arraybackslash}p{6.2cm}>{\raggedright\arraybackslash}p{7.2cm}}
-\toprule
-\textbf{Gap from the literature} & \textbf{Hypothesis that addresses it} \\
-\midrule
-Corpora are edited continuously; freshness unaddressed & H4: incremental indexing proportional to change size \\
-Chunking correctness criteria absent & H1: no-byte-loss definition-aligned chunking \\
-Representation focus ignores identifier rarity & H2: IDF-weighted hybrid scoring \\
-Hierarchical summarization exists only LLM-in-the-loop, pipeline-form & H3: deterministic parent rollups at zero marginal cost, attached to hits \\
-Neural engines assume downloads/networks & H5 + MH: exact search adequate at codebase scale; offline as a design point \\
-ANN assumed necessary; fidelity unmeasured & H6: approximate mirror preserves golden ranking \\
-Grammar cost uncontrolled in multi-language tools & H7: feature-gated grammars control footprint \\
-\bottomrule
-\end{tabular}
-\end{center}
 
 \section{System Design}
 \label{sec:design}
@@ -624,7 +623,7 @@ HNSW-class approximate index exists in the system
 All experiments run against the production implementation
 (\texttt{coderag} 0.1.x, Rust edition 2021, rustc MSRV 1.85) on an
 Apple-silicon macOS machine. Every experiment is reproducible from the
-repository; commands are collected in Appendix~\ref{app:repro}.
+repository checkout.
 
 \subsection{Experiment for H1: chunking coverage and decomposition}
 \label{sec:exp-chunking}
@@ -1081,69 +1080,6 @@ exists. Both are specified as falsifiable future work rather than left
 implicit. CodeRAG is open source (Apache-2.0) and published on crates.io;
 the repository reproduces every number in this thesis.
 \end{minipage}
-
-\appendix
-
-\section{Reproduction}
-\label{app:repro}
-
-All commands run from the repository root. The full test gate:
-
-\begin{lstlisting}
-cargo test --workspace        # unit + integration + golden benchmark
-cargo test -p coderag --features ann   # ANN parity (bit-exact) + recall
-cargo clippy --workspace --all-targets -- -D warnings
-\end{lstlisting}
-
-Experiment-specific entry points:
-
-\noindent\begin{minipage}{\textwidth}
-\begin{lstlisting}
-# H5: pinned-corpus latency benchmark (Table 1)
-cargo run --release -p coderag --example bench_search
-
-# H5: measured linear scaling across 540..8,640 chunks (Table 2)
-cargo run --release -p coderag --example bench_scaling
-
-# H7: slim build verification
-cargo install --path crates/coderag-cli \
-  --no-default-features --features lang-rust
-cargo tree -p coderag-cli --no-default-features --features lang-rust
-\end{lstlisting}
-\end{minipage}
-
-\noindent\begin{minipage}{\textwidth}
-\begin{lstlisting}
-# H2/H6: golden retrieval benchmark (16 languages, 27 queries)
-cargo test -p coderag --test retrieval_fixtures
-
-# H2: scoring ablation — vector-only vs hybrid vs lexical-only
-cargo run --release -p coderag --example bench_quality
-
-# MH: chunking-strategy ablation — syntax vs naive line windows
-cargo run --release -p coderag --example bench_chunking
-\end{lstlisting}
-\end{minipage}
-
-\noindent\begin{minipage}{\textwidth}
-\begin{lstlisting}
-# H3: rollup context economy (Section 6.3: 86.5% aggregate compression)
-cargo run -p coderag-cli -- index   # build the dogfood index first
-python3 thesis/measure_rollup_economy.py
-
-# dogfood: index this repository and query it
-cargo run -p coderag-cli -- index
-cargo run -p coderag-cli -- search "inverse document frequency"
-cargo run -p coderag-cli -- outline crates/coderag/src/engine.rs
-\end{lstlisting}
-\end{minipage}
-
-Measured-coverage summary at the time of writing: 90.93\% total lines
-(\texttt{cargo llvm-cov --workspace}), 98.70\% on the grammar registry,
-95.69\% on the chunker, 89.49\% on the engine. The test suite is hermetic:
-temp-dir fixtures, offline provider, loopback-only HTTP in provider tests;
-no API key or network access is required for any experiment in this
-thesis.
 
 \bibliographystyle{plainnat}
 {\footnotesize\bibliography{references}}
